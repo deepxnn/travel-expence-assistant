@@ -1,0 +1,9 @@
+# secrets - never upload
+.env
+
+# the toy box - others rebuild it from requirements.txt
+.venv/
+
+# Python's temporary files
+__pycache__/
+*.pyc
