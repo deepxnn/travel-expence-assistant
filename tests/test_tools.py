@@ -7,6 +7,7 @@ from expense_agent.tools import (
     calculate_food_claim,
     calculate_hotel_claim,
     check_missing_bills,
+    find_approval_tier,
     sum_claim_total,
 )
 
@@ -118,6 +119,89 @@ def test_sum_claim_total_negative_amount_returns_error():
         {"items": [{"label": "Hotel", "amount": 9000}, {"label": "Refund", "amount": -500}]}
     )
     assert "error" in result
+
+
+# --- Approval tier ----------------------------------------------------------
+# Mirrors the claim approval table in approval_hierarchy.md §4.
+TIERS = [
+    {"min_amount": 0, "max_amount": 10000, "approvers": ["Reporting Manager"]},
+    {"min_amount": 10001, "max_amount": 50000,
+     "approvers": ["Reporting Manager", "Department Head"]},
+    {"min_amount": 50001, "max_amount": None,
+     "approvers": ["Reporting Manager", "Department Head", "Finance Controller"]},
+]
+
+
+def test_approval_tier_boundary_values():
+    at_limit = find_approval_tier.invoke({"amount": 10000, "tiers": TIERS})
+    just_over = find_approval_tier.invoke({"amount": 10001, "tiers": TIERS})
+    assert at_limit["approvers"] == ["Reporting Manager"]
+    assert just_over["approvers"] == ["Reporting Manager", "Department Head"]
+
+
+def test_approval_tier_fractional_amount_between_whole_rupee_tiers():
+    result = find_approval_tier.invoke({"amount": 10000.5, "tiers": TIERS})
+    assert result["approvers"] == ["Reporting Manager", "Department Head"]
+
+
+def test_approval_tier_open_ended_top_tier():
+    result = find_approval_tier.invoke({"amount": 2_500_000, "tiers": TIERS})
+    assert result["tier"]["max_amount"] is None
+    assert "Finance Controller" in result["approvers"]
+
+
+def test_approval_tier_top_tier_without_max_amount():
+    tiers = [
+        {"min_amount": 0, "max_amount": 100, "approvers": ["A"]},
+        {"min_amount": 101, "max_amount": 500, "approvers": ["A", "B"]},
+        {"min_amount": 501, "approvers": ["A", "B", "C"]},
+    ]
+    result = find_approval_tier.invoke({"amount": 10_000, "tiers": tiers})
+    assert result["approvers"] == ["A", "B", "C"]
+    assert result["tier"]["max_amount"] is None
+
+
+def test_approval_tier_negative_top_max_amount_hints_to_omit_it():
+    tiers = [
+        {"min_amount": 0, "max_amount": 100, "approvers": ["A"]},
+        {"min_amount": 101, "max_amount": -1, "approvers": ["A", "B"]},
+    ]
+    result = find_approval_tier.invoke({"amount": 50, "tiers": tiers})
+    assert "leave out max_amount" in result["error"]
+
+
+def test_approval_tier_order_of_tiers_does_not_matter():
+    result = find_approval_tier.invoke({"amount": 20000, "tiers": list(reversed(TIERS))})
+    assert result["approvers"] == ["Reporting Manager", "Department Head"]
+
+
+def test_approval_tier_gap_returns_error():
+    tiers = [
+        {"min_amount": 0, "max_amount": 10000, "approvers": ["A"]},
+        {"min_amount": 12000, "max_amount": None, "approvers": ["B"]},
+    ]
+    result = find_approval_tier.invoke({"amount": 5000, "tiers": tiers})
+    assert "Gap" in result["error"]
+
+
+def test_approval_tier_overlap_returns_error():
+    tiers = [
+        {"min_amount": 0, "max_amount": 10000, "approvers": ["A"]},
+        {"min_amount": 9000, "max_amount": None, "approvers": ["B"]},
+    ]
+    result = find_approval_tier.invoke({"amount": 5000, "tiers": tiers})
+    assert "overlap" in result["error"]
+
+
+def test_approval_tier_amount_below_lowest_tier_returns_error():
+    tiers = [{"min_amount": 100, "max_amount": None, "approvers": ["A"]}]
+    result = find_approval_tier.invoke({"amount": 50, "tiers": tiers})
+    assert "No tier covers" in result["error"]
+
+
+def test_approval_tier_negative_amount_returns_error():
+    result = find_approval_tier.invoke({"amount": -1, "tiers": TIERS})
+    assert "negative" in result["error"]
 
 
 # --- Invalid input ----------------------------------------------------------

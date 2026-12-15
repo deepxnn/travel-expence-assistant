@@ -17,6 +17,7 @@ from expense_agent.tools import (
     calculate_food_claim,
     calculate_hotel_claim,
     check_missing_bills,
+    find_approval_tier,
     sum_claim_total,
 )
 
@@ -47,7 +48,13 @@ def build_agent(model_name: str | None = None):
 
     return create_deep_agent(
         model=model,
-        tools=[calculate_hotel_claim, calculate_food_claim, check_missing_bills, sum_claim_total],
+        tools=[
+            calculate_hotel_claim,
+            calculate_food_claim,
+            check_missing_bills,
+            sum_claim_total,
+            find_approval_tier,
+        ],
         system_prompt=SYSTEM_PROMPT,
         backend=backend,
         permissions=read_only,

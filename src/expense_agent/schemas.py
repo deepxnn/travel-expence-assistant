@@ -4,15 +4,26 @@ Field descriptions are sent to the model as part of the ExpenseAnswer tool schem
 Amounts are strings so they can hold formatted rupees, "not given" or "up to ₹X/day".
 """
 
+import re
 from typing import Literal
 
 from pydantic import BaseModel, Field
+
+# Models often prefix list items with "1.", "2)", "-" or "*"; to_markdown adds its own.
+_LIST_MARKER = re.compile(r"^\s*(?:\d+[.)]|[-*•])\s+")
+
+
+def _strip_marker(text: str) -> str:
+    return _LIST_MARKER.sub("", text, count=1).strip()
 
 
 class TripFact(BaseModel):
     fact: str = Field(description='e.g. "Destination", "Destination tier", "Hotel nights", "Band".')
     value: str = Field(description='e.g. "Chennai", "Tier 1 (POL-TRV-001 §3)", "2", "L2".')
-    given_or_assumed: Literal["given", "assumed"]
+    given_or_assumed: Literal["given", "assumed", "from policy"] = Field(
+        description='"given": stated in the user\'s message. "from policy": looked up in a '
+        'policy document (tier, limits). "assumed": inferred (e.g. nights from days, band).'
+    )
 
 
 class EligibleAmount(BaseModel):
@@ -45,7 +56,8 @@ class ExpenseAnswer(BaseModel):
     )
     approval: str = Field(
         description="Estimated total claim (from sum_claim_total), the claim approval tier and "
-        "its approvers, and the extra approvals and forms needed for exceptions."
+        "its approvers (from find_approval_tier), and the extra approvals and forms needed "
+        "for exceptions."
     )
     next_steps: list[str] = Field(
         description="What the employee should do now, in order, including deadlines."
@@ -58,7 +70,7 @@ class ExpenseAnswer(BaseModel):
         """Render the answer as markdown sections."""
 
         def bullets(items: list[str]) -> list[str]:
-            return [f"- {item}" for item in items] or ["- None"]
+            return [f"- {_strip_marker(item)}" for item in items] or ["- None"]
 
         lines = ["## Verdict", self.verdict, "", "## Trip facts and assumptions"]
         lines += [f"- **{f.fact}:** {f.value} ({f.given_or_assumed})" for f in self.trip_facts]
@@ -77,6 +89,6 @@ class ExpenseAnswer(BaseModel):
         lines += ["", "## Not eligible / exceptions", *bullets(self.not_eligible_or_exceptions)]
         lines += ["", "## Approval process", self.approval]
         lines += ["", "## Next steps"]
-        lines += [f"{n}. {step}" for n, step in enumerate(self.next_steps, start=1)]
+        lines += [f"{n}. {_strip_marker(step)}" for n, step in enumerate(self.next_steps, start=1)]
         lines += ["", "## Sources", *bullets(self.sources)]
         return "\n".join(lines)

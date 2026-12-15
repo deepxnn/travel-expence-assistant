@@ -7,7 +7,8 @@ Each tool returns a dict with the figures and a plain-English "explanation". Inv
 input returns {"error": ...} instead of raising, so the agent can correct its call.
 """
 
-from typing import TypedDict
+import math
+from typing import NotRequired, TypedDict
 
 from langchain.tools import tool
 
@@ -15,6 +16,12 @@ from langchain.tools import tool
 class ClaimItem(TypedDict):
     label: str
     amount: float
+
+
+class ApprovalTier(TypedDict):
+    min_amount: float
+    max_amount: NotRequired[float | None]
+    approvers: list[str]
 
 
 def _money(amount: float) -> str:
@@ -232,3 +239,100 @@ def sum_claim_total(items: list[ClaimItem]) -> dict:
         "total": total,
         "explanation": f"{breakdown} = {_money(total)}.",
     }
+
+
+_OPEN_TOP_HINT = "For the highest tier with no upper limit, leave out max_amount."
+_CONTIGUOUS_HINT = (
+    "Each tier's min_amount should be the previous tier's max_amount + 1 "
+    "(e.g. 0-100, then 101-500)."
+)
+
+
+def _upper(tier: ApprovalTier) -> float | None:
+    """The tier's max_amount, or None when it has no upper limit."""
+    upper = tier.get("max_amount")
+    # Models sometimes send "Infinity" for an open-ended tier; treat it like an omission.
+    return None if upper is None or math.isinf(upper) else upper
+
+
+def _tier_range(tier: ApprovalTier) -> str:
+    upper = _upper(tier)
+    if upper is None:
+        return f"{_money(tier['min_amount'])} and above"
+    return f"{_money(tier['min_amount'])} to {_money(upper)}"
+
+
+@tool
+def find_approval_tier(amount: float, tiers: list[ApprovalTier]) -> dict:
+    """Find which claim approval tier applies to a claim amount.
+
+    Take the tiers from the claim approval table in the policy documents. Pass the total
+    returned by sum_claim_total as amount; do not compare amounts yourself.
+
+    Example tiers argument (dummy numbers; the highest tier omits max_amount):
+        [{"min_amount": 0, "max_amount": 100, "approvers": ["Role A"]},
+         {"min_amount": 101, "max_amount": 500, "approvers": ["Role A", "Role B"]},
+         {"min_amount": 501, "approvers": ["Role A", "Role B", "Role C"]}]
+
+    Args:
+        amount: Total claim amount, in rupees.
+        tiers: Every tier of the table, each with "min_amount", "max_amount" and
+            "approvers" (list of roles), in rupees. Leave out max_amount for the highest
+            tier if it has no upper limit.
+    """
+    if amount < 0:
+        return {"error": "amount cannot be negative. Pass the total from sum_claim_total."}
+    if not tiers:
+        return {"error": "tiers must list every tier of the approval table."}
+
+    ordered = sorted(tiers, key=lambda t: t["min_amount"])
+    last_index = len(ordered) - 1
+    for index, tier in enumerate(ordered):
+        upper = _upper(tier)
+        if tier["min_amount"] < 0:
+            return {"error": f"min_amount cannot be negative ({_tier_range(tier)}). "
+                    "Use 0 for the lowest tier."}
+        if index == last_index and upper is not None and upper <= tier["min_amount"]:
+            return {"error": f"Invalid highest tier: max_amount {upper:g} is not above "
+                    f"min_amount {tier['min_amount']:g}. {_OPEN_TOP_HINT}"}
+        if upper is not None and upper < tier["min_amount"]:
+            return {"error": f"Invalid tier: max_amount {upper:g} is below min_amount "
+                    f"{tier['min_amount']:g}. max_amount must be at least min_amount."}
+        if upper is None and index < last_index:
+            return {"error": f"Tier {_tier_range(tier)} has no max_amount but is not the "
+                    "highest tier. Give max_amount for every tier except the highest."}
+        if index == 0:
+            continue
+        previous_upper = _upper(ordered[index - 1])
+        if tier["min_amount"] <= previous_upper:
+            return {"error": f"Tiers overlap: {_tier_range(ordered[index - 1])} and "
+                    f"{_tier_range(tier)}. {_CONTIGUOUS_HINT}"}
+        # Policy tables use whole rupees ("up to 10,000", "10,001 to 50,000"), so a gap
+        # of up to ₹1 is contiguous; amounts inside it belong to the higher tier.
+        if tier["min_amount"] > previous_upper + 1:
+            return {"error": f"Gap between tiers: {_tier_range(ordered[index - 1])} and "
+                    f"{_tier_range(tier)}. {_CONTIGUOUS_HINT}"}
+
+    if amount < ordered[0]["min_amount"]:
+        return {"error": f"No tier covers {_money(amount)}: the lowest tier starts at "
+                f"{_money(ordered[0]['min_amount'])}. Include every tier, starting from 0."}
+
+    for tier in ordered:
+        upper = _upper(tier)
+        if upper is None or amount <= upper:
+            approvers = list(tier["approvers"])
+            return {
+                "tier": {
+                    "min_amount": tier["min_amount"],
+                    "max_amount": upper,
+                    "approvers": approvers,
+                },
+                "approvers": approvers,
+                "explanation": (
+                    f"{_money(amount)} falls in the {_tier_range(tier)} tier: approved by "
+                    f"{', '.join(approvers)}."
+                ),
+            }
+
+    return {"error": f"No tier covers {_money(amount)}: the highest tier ends at "
+            f"{_money(_upper(ordered[-1]))}. {_OPEN_TOP_HINT}"}
