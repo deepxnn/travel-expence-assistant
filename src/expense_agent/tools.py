@@ -1,15 +1,20 @@
 """Calculator tools for the expense agent.
 
-Design rule: these tools contain NO policy numbers. The agent reads the limits from
-knowledge_base/ (the single source of truth) and passes them in as arguments.
-The tools only do arithmetic and rule checks, so the model never has to do maths itself.
+The tools hold no policy numbers: knowledge_base/ is the single source of truth, so the
+agent reads the limits there and passes them in as arguments.
 
-Each tool returns a dict: the numbers, plus a short plain-English "explanation".
-If the input is invalid, the dict holds an "error" message instead of raising,
-so the agent can read the problem and try again.
+Each tool returns a dict with the figures and a plain-English "explanation". Invalid
+input returns {"error": ...} instead of raising, so the agent can correct its call.
 """
 
+from typing import TypedDict
+
 from langchain.tools import tool
+
+
+class ClaimItem(TypedDict):
+    label: str
+    amount: float
 
 
 def _money(amount: float) -> str:
@@ -17,7 +22,6 @@ def _money(amount: float) -> str:
     return f"₹{amount:,.2f}".replace(".00", "")
 
 
-# --- 1. Hotel ---------------------------------------------------------------
 @tool
 def calculate_hotel_claim(
     nightly_rate: float,
@@ -25,16 +29,16 @@ def calculate_hotel_claim(
     nightly_limit: float,
     max_excess_percent: float,
 ) -> dict:
-    """Work out how much of a hotel bill can be claimed, with and without an exception.
+    """Calculate the claimable hotel amount, with and without an approved exception.
 
-    Read nightly_limit and max_excess_percent from the policy documents first.
+    Take nightly_limit and max_excess_percent from the policy documents.
 
     Args:
-        nightly_rate: What the hotel actually cost per night, in rupees.
-        nights: Number of nights stayed (must be more than 0).
-        nightly_limit: The employee's hotel limit per night from the policy, in rupees.
-        max_excess_percent: Highest excess above the limit that an approved exception
-            can cover, in percent (e.g. 25 for 25%).
+        nightly_rate: Actual hotel cost per night, in rupees.
+        nights: Number of nights stayed (greater than 0).
+        nightly_limit: The employee's policy limit per night, in rupees.
+        max_excess_percent: Maximum excess over the limit an approved exception can
+            cover, in percent (e.g. 25 for 25%).
     """
     if nights <= 0:
         return {"error": "nights must be more than 0."}
@@ -44,8 +48,6 @@ def calculate_hotel_claim(
         return {"error": "nightly_limit must be more than 0."}
 
     total_spent = nightly_rate * nights
-
-    # Without an exception the company pays at most the limit each night.
     eligible_without = min(nightly_rate, nightly_limit) * nights
     employee_pays_without = total_spent - eligible_without
 
@@ -54,8 +56,8 @@ def calculate_hotel_claim(
     exception_needed = excess_per_night > 0
     excess_within_cap = excess_percent <= max_excess_percent
 
-    # With an approved exception the company pays up to limit + max_excess_percent.
-    # Anything above that cap is still the employee's cost (even with approval).
+    # Policy: an exception covers at most limit + max_excess_percent; anything above that
+    # cap is the employee's cost even when the exception is approved.
     approvable_cap = nightly_limit * (1 + max_excess_percent / 100)
     eligible_with = min(nightly_rate, approvable_cap) * nights
     employee_pays_with = total_spent - eligible_with
@@ -96,17 +98,16 @@ def calculate_hotel_claim(
     }
 
 
-# --- 2. Food ----------------------------------------------------------------
 @tool
 def calculate_food_claim(daily_spends: list[float], daily_limit: float) -> dict:
-    """Work out the claimable food amount when each day has its own limit.
+    """Calculate the claimable food amount, capping each day at daily_limit.
 
-    Each day is capped separately at daily_limit. Unused amounts do NOT carry over
-    to other days. Read daily_limit from the policy documents first.
+    Unused allowance does not carry over between days. Take daily_limit from the
+    policy documents.
 
     Args:
-        daily_spends: Food spent on each day of the trip, in rupees, one number per day.
-        daily_limit: The employee's food limit per day from the policy, in rupees.
+        daily_spends: Food spend for each day of the trip, in rupees, one value per day.
+        daily_limit: The employee's policy food limit per day, in rupees.
     """
     if not daily_spends:
         return {"error": "daily_spends must list at least one day."}
@@ -141,7 +142,6 @@ def calculate_food_claim(daily_spends: list[float], daily_limit: float) -> dict:
     }
 
 
-# --- 3. Missing bills -------------------------------------------------------
 @tool
 def check_missing_bills(
     missing_bill_amounts: list[float],
@@ -151,14 +151,14 @@ def check_missing_bills(
 ) -> dict:
     """Check which lost bills can be claimed with a self-declaration form.
 
-    Read the three limits from the policy documents first. Bills are checked in the
-    order given. A claimed amount is still subject to the normal daily limits.
+    Bills are checked in the order given. Claimed amounts remain subject to the normal
+    daily limits. Take all three limits from the policy documents.
 
     Args:
         missing_bill_amounts: Amount of each lost bill on the trip, in rupees.
-        per_bill_limit: Highest amount allowed for a single missing bill, in rupees.
-        max_bills: Highest number of missing bills allowed per trip.
-        max_total: Highest total of missing bills allowed per trip, in rupees.
+        per_bill_limit: Maximum amount for a single missing bill, in rupees.
+        max_bills: Maximum number of missing bills per trip.
+        max_total: Maximum total of missing bills per trip, in rupees.
     """
     if per_bill_limit < 0 or max_total < 0 or max_bills < 0:
         return {"error": "Limits cannot be negative."}
@@ -166,7 +166,7 @@ def check_missing_bills(
         return {"error": "Bill amounts cannot be negative."}
 
     qualifying_bills = []
-    rejected_bills = []  # each item: {"bill", "amount", "reason"}
+    rejected_bills = []
     running_total = 0.0
 
     for number, amount in enumerate(missing_bill_amounts, start=1):
@@ -184,7 +184,7 @@ def check_missing_bills(
             continue
         rejected_bills.append({"bill": number, "amount": amount, "reason": reason})
 
-    # "allowed" means every missing bill can be claimed by declaration.
+    # True only if every missing bill qualifies, not just some of them.
     allowed = not rejected_bills
 
     if allowed:
@@ -204,4 +204,31 @@ def check_missing_bills(
         "rejected_bills": rejected_bills,
         "total_claimable_via_declaration": running_total,
         "explanation": explanation,
+    }
+
+
+@tool
+def sum_claim_total(items: list[ClaimItem]) -> dict:
+    """Add up claim amounts into one total, e.g. to choose the approval tier.
+
+    Pass the eligible amounts returned by the other calculator tools; do not add
+    amounts yourself.
+
+    Args:
+        items: One entry per expense, each with a "label" (e.g. "Hotel") and an
+            "amount" in rupees.
+    """
+    if not items:
+        return {"error": "items must list at least one expense."}
+    if any(item["amount"] < 0 for item in items):
+        return {"error": "Amounts cannot be negative."}
+
+    per_item = [{"label": item["label"], "amount": item["amount"]} for item in items]
+    total = sum(item["amount"] for item in per_item)
+    breakdown = " + ".join(f"{item['label']} {_money(item['amount'])}" for item in per_item)
+
+    return {
+        "per_item": per_item,
+        "total": total,
+        "explanation": f"{breakdown} = {_money(total)}.",
     }

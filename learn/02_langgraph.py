@@ -1,8 +1,7 @@
-"""Step 9: let LangGraph run the agent loop for us.
+"""The tool-calling loop from 01_tools.py as a LangGraph graph.
 
-In 01_tools.py we ran the loop by hand (call model -> run tools -> call model).
-Here LangGraph runs that same loop: we describe it once as a graph, and it
-decides when to call the tools and when to stop.
+Part A builds the agent -> tools -> agent graph by hand; Part B builds the same agent
+with create_agent.
 """
 
 import os
@@ -18,7 +17,6 @@ from langgraph.prebuilt import ToolNode, tools_condition
 load_dotenv()
 
 
-# --- Tools (hard-coded data for now) ---------------------------------------
 HOTEL_LIMITS = {"chennai": 4500, "coimbatore": 3500, "bengaluru": 5000}
 FOOD_ALLOWANCES = {"chennai": 1000, "coimbatore": 800, "bengaluru": 1200}
 
@@ -53,35 +51,22 @@ Q2 = (
 )
 
 
-# ===========================================================================
-# PART A: build the graph by hand
-# ---------------------------------------------------------------------------
-# STATE: the data passed between nodes. MessagesState is just
-#   {"messages": [...]}, and new messages a node returns are APPENDED, not replaced.
-# NODE: a step that reads the state and returns an update. Here:
-#   "agent" calls the model, "tools" runs whatever tools the model asked for.
-# EDGE: a fixed "go here next" arrow.
-# CONDITIONAL EDGE: picks the next node at run time. tools_condition checks
-#   the last message: tool calls -> "tools", otherwise -> END. This is the
-#   "stop when there are no tool calls" check our manual loop was missing.
-# tools -> agent is the arrow that makes it a LOOP.
-# COMPILE: checks the graph and turns it into something we can invoke/stream.
-# ===========================================================================
+# --- Part A: graph built by hand ---------------------------------------------
 model_with_tools = model.bind_tools(tools)
 
 
 def agent(state: MessagesState):
-    """Node: send the whole conversation to the model, append its reply."""
+    """Call the model on the full conversation and append its reply."""
     reply = model_with_tools.invoke(state["messages"])
     return {"messages": [reply]}
 
 
 builder = StateGraph(MessagesState)
 builder.add_node("agent", agent)
-builder.add_node("tools", ToolNode(tools))  # runs tool calls, returns ToolMessages
+builder.add_node("tools", ToolNode(tools))
 
 builder.add_edge(START, "agent")
-builder.add_conditional_edges("agent", tools_condition)  # -> "tools" or END
+builder.add_conditional_edges("agent", tools_condition)
 builder.add_edge("tools", "agent")
 
 graph = builder.compile()
@@ -106,7 +91,6 @@ def summarize(node: str, update: dict) -> str:
 
 for i, question in enumerate([Q1, Q2], start=1):
     print(f"\n--- Q{i}: {question}")
-    # stream_mode="updates" yields {node_name: update} after each node runs.
     for step, chunk in enumerate(
         graph.stream({"messages": [HumanMessage(question)]}, stream_mode="updates"), start=1
     ):
@@ -114,12 +98,7 @@ for i, question in enumerate([Q1, Q2], start=1):
             print(f"step {step} [{node}] {summarize(node, update)}")
 
 
-# ===========================================================================
-# PART B: the shortcut
-# ---------------------------------------------------------------------------
-# create_agent builds this same agent -> tools -> agent graph for us
-# (plus extras like system prompts and middleware). Same loop, one line.
-# ===========================================================================
+# --- Part B: same agent via create_agent -------------------------------------
 print("\n=== PART B: create_agent ===")
 shortcut_agent = create_agent(model, tools=tools)
 result = shortcut_agent.invoke({"messages": [HumanMessage(Q2)]})

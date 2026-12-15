@@ -1,13 +1,13 @@
-"""Unit tests for the calculator tools. No model is called here.
+"""Unit tests for the calculator tools (no model calls).
 
-Tools made with @tool are called with .invoke({...}), the same way the agent calls them.
-The limits below are example arguments, like the agent would read from knowledge_base/.
+Limits are passed as arguments, as the agent does after reading knowledge_base/.
 """
 
 from expense_agent.tools import (
     calculate_food_claim,
     calculate_hotel_claim,
     check_missing_bills,
+    sum_claim_total,
 )
 
 
@@ -87,8 +87,8 @@ def test_three_missing_bills_not_allowed():
 
 
 def test_missing_bills_total_over_max_not_allowed():
-    # With max 2 bills of 500 the total can never pass 1000, so allow 3 bills here
-    # to reach the total rule: 400 + 400 + 300 = 1100 > 1000.
+    # With max_bills=2 and per_bill_limit=500 the total can never exceed 1000, so
+    # max_bills=3 is needed to exercise the total rule (400 + 400 + 300 > 1000).
     result = check_missing_bills.invoke(
         {"missing_bill_amounts": [400, 400, 300], "per_bill_limit": 500, "max_bills": 3, "max_total": 1000}
     )
@@ -96,6 +96,28 @@ def test_missing_bills_total_over_max_not_allowed():
     assert result["rejected_bills"][0]["bill"] == 3
     assert "total" in result["rejected_bills"][0]["reason"]
     assert result["total_claimable_via_declaration"] == 800
+
+
+# --- Claim total ------------------------------------------------------------
+def test_sum_claim_total():
+    result = sum_claim_total.invoke(
+        {"items": [{"label": "Hotel", "amount": 9000}, {"label": "Food", "amount": 2750.5}]}
+    )
+    assert result["total"] == 11750.5
+    assert [item["label"] for item in result["per_item"]] == ["Hotel", "Food"]
+    assert "Hotel" in result["explanation"]
+
+
+def test_sum_claim_total_empty_list_returns_error():
+    result = sum_claim_total.invoke({"items": []})
+    assert "error" in result
+
+
+def test_sum_claim_total_negative_amount_returns_error():
+    result = sum_claim_total.invoke(
+        {"items": [{"label": "Hotel", "amount": 9000}, {"label": "Refund", "amount": -500}]}
+    )
+    assert "error" in result
 
 
 # --- Invalid input ----------------------------------------------------------
