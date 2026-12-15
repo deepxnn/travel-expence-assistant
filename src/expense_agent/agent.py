@@ -8,7 +8,7 @@ from deepagents.middleware.filesystem import FilesystemPermission
 from dotenv import load_dotenv
 from langchain.agents.middleware import TodoListMiddleware
 from langchain.agents.structured_output import ToolStrategy
-from langchain.chat_models import init_chat_model
+from langchain.chat_models import BaseChatModel, init_chat_model
 from langgraph.types import Checkpointer
 
 from expense_agent.answer_guard import AnswerGuardMiddleware
@@ -16,6 +16,7 @@ from expense_agent.paths import KNOWLEDGE_BASE_DIR
 from expense_agent.policy_lookup import get_trip_limits
 from expense_agent.prompts import SYSTEM_PROMPT
 from expense_agent.schemas import ExpenseAnswer
+from expense_agent.subagents import build_policy_researcher, disable_general_purpose_subagent
 from expense_agent.tools import (
     calculate_food_claim,
     calculate_hotel_claim,
@@ -26,10 +27,7 @@ from expense_agent.tools import (
 
 
 def build_agent(model_name: str | None = None, checkpointer: Checkpointer | None = None):
-    """Return the expense agent as a compiled LangGraph graph.
-
-    The agent reads policies from knowledge_base/ (mounted read-only at "/") and does
-    all arithmetic through the calculator tools.
+    """Return the expense agent on a Gemini model, as a compiled LangGraph graph.
 
     Args:
         model_name: Gemini model to use; defaults to the GEMINI_MODEL env var.
@@ -43,10 +41,19 @@ def build_agent(model_name: str | None = None, checkpointer: Checkpointer | None
         # Google's SDK counts attempts, not retries: 3 = first call + 2 retries.
         max_retries=3,
     )
+    return create_expense_agent(model, checkpointer)
 
+
+def create_expense_agent(model: BaseChatModel, checkpointer: Checkpointer | None = None):
+    """Assemble the expense agent around an already-created chat model.
+
+    The policy-researcher subagent reads policies from knowledge_base/ (mounted
+    read-only at "/"); the main agent does all arithmetic through the calculator tools.
+    """
     # virtual_mode confines all file access to knowledge_base/, exposed to the agent as "/".
     backend = FilesystemBackend(root_dir=str(KNOWLEDGE_BASE_DIR), virtual_mode=True)
     read_only = [FilesystemPermission(operations=["write"], paths=["/**"], mode="deny")]
+    disable_general_purpose_subagent()
 
     return create_deep_agent(
         model=model,
@@ -59,6 +66,7 @@ def build_agent(model_name: str | None = None, checkpointer: Checkpointer | None
             find_approval_tier,
         ],
         system_prompt=SYSTEM_PROMPT,
+        subagents=[build_policy_researcher(model, backend)],
         backend=backend,
         permissions=read_only,
         # deepagents 0.7.46 does not include write_todos by default.

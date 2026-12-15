@@ -39,6 +39,8 @@ class RunEvent:
     kind:
         "attempt"  - a run is starting; `model` is the model used.
         "update"   - a LangGraph stream update; `update` is {node_name: node_update}.
+                     `namespace` is () for the main agent and non-empty for a
+                     subagent run started by the `task` tool.
         "retry"    - `model` failed with HTTP `status_code`; the run resumes from the
                      failed step on the same model after `wait_seconds`.
         "fallback" - `model` failed with HTTP `status_code`; `next_model` is tried next.
@@ -49,6 +51,7 @@ class RunEvent:
     kind: Literal["attempt", "update", "retry", "fallback", "done"]
     model: str
     update: dict[str, Any] | None = None
+    namespace: tuple[str, ...] = ()
     status_code: int | None = None
     next_model: str | None = None
     wait_seconds: int | None = None
@@ -84,12 +87,14 @@ def _stream_segment(
     graph_input=None resumes the thread from its last checkpoint instead of starting over.
     """
     answer = None
-    for chunk in agent.stream(graph_input, config, stream_mode="updates"):
-        # ToolStrategy puts the parsed answer in the "model" node's update.
+    for namespace, chunk in agent.stream(
+        graph_input, config, stream_mode="updates", subgraphs=True
+    ):
+        # ToolStrategy puts the parsed answer in the main agent's "model" node update.
         model_update = chunk.get("model")
-        if isinstance(model_update, dict) and model_update.get("structured_response"):
+        if not namespace and isinstance(model_update, dict) and model_update.get("structured_response"):
             answer = model_update["structured_response"]
-        yield RunEvent("update", model_name, update=chunk)
+        yield RunEvent("update", model_name, update=chunk, namespace=namespace)
     return answer
 
 

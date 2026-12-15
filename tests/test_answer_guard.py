@@ -11,7 +11,7 @@ from expense_agent.answer_guard import (
     AnswerGuardMiddleware,
     missing_requirements,
 )
-from expense_agent.schemas import ExpenseAnswer, TripFact
+from expense_agent.schemas import EligibleAmount, ExpenseAnswer, TripFact
 
 QUESTION = HumanMessage(
     "I am travelling from Coimbatore to Chennai for three days. My hotel costs ₹5,500 per "
@@ -26,33 +26,59 @@ def tool_exchange(name: str, result: dict, call_id: str) -> list:
     ]
 
 
-def history(*tool_names: str, hotel_limit=4500) -> list:
+def history(*tool_names: str, hotel_limit=4500, question: HumanMessage = QUESTION) -> list:
     results = {
         "get_trip_limits": {"tier": "Tier 1", "hotel_limit_per_night": hotel_limit},
         "calculate_hotel_claim": {"eligible_without_exception": 9000},
         "sum_claim_total": {"total": 9000},
         "find_approval_tier": {"approvers": ["Reporting Manager"]},
     }
-    messages = [QUESTION]
+    messages = [question]
     for index, name in enumerate(tool_names):
         messages += tool_exchange(name, results[name], f"call-{index}")
     return messages
 
 
 ALL_TOOLS = ("get_trip_limits", "calculate_hotel_claim", "sum_claim_total", "find_approval_tier")
+NIGHTS_FACT = TripFact(fact="Hotel nights", value="2", given_or_assumed="assumed")
 
 
-def answer(band_assumed: bool = False, other_bands: bool = False) -> ExpenseAnswer:
+def row(item: str) -> EligibleAmount:
+    return EligibleAmount(
+        item=item, spent="not given", limit="see rule", eligible="see rule",
+        employee_pays="-", source="POL-TRV-001",
+    )
+
+
+def answer(
+    band_assumed: bool = False,
+    other_bands: bool = False,
+    fare_row: bool = True,
+    conveyance_row: bool = True,
+    nights_fact: TripFact | None = NIGHTS_FACT,
+    travel_request_step: bool = True,
+) -> ExpenseAnswer:
+    """A complete answer for QUESTION; each argument removes or changes one part."""
     facts = [TripFact(fact="Band", value="L2", given_or_assumed="assumed" if band_assumed else "given")]
+    if nights_fact:
+        facts.append(nights_fact)
     if other_bands:
         facts.append(TripFact(fact="Other bands", value="L1: ₹3,500/night", given_or_assumed="from policy"))
+    rows = [row("Hotel (2 nights)")]
+    if fare_row:
+        rows.append(row("Travel fare (train, Coimbatore–Chennai)"))
+    if conveyance_row:
+        rows.append(row("Local conveyance"))
+    steps = ["Submit the claim within 30 days."]
+    if travel_request_step:
+        steps.insert(0, "Raise a Travel Request and get it approved before travelling.")
     return ExpenseAnswer(
         verdict="Partly.",
         trip_facts=facts,
-        eligible_amounts=[],
+        eligible_amounts=rows,
         not_eligible_or_exceptions=[],
         approval="Reporting Manager.",
-        next_steps=[],
+        next_steps=steps,
         sources=[],
     )
 
@@ -108,6 +134,59 @@ def test_other_bands_fact_required_when_band_assumed():
     ) == []
 
 
+def test_travel_fare_row_required():
+    problems = missing_requirements(history(*ALL_TOOLS), answer(fare_row=False))
+    assert len(problems) == 1
+    assert "Travel fare" in problems[0]
+
+
+def test_local_conveyance_row_does_not_count_as_travel_fare():
+    final_answer = answer(fare_row=False)
+    final_answer.eligible_amounts.append(row("Local travel at destination"))
+    problems = missing_requirements(history(*ALL_TOOLS), final_answer)
+    assert any("Travel fare" in p for p in problems)
+
+
+def test_local_conveyance_row_required():
+    problems = missing_requirements(history(*ALL_TOOLS), answer(conveyance_row=False))
+    assert len(problems) == 1
+    assert "Local conveyance" in problems[0]
+
+
+def test_hotel_nights_fact_required_when_user_gave_days_only():
+    problems = missing_requirements(history(*ALL_TOOLS), answer(nights_fact=None))
+    assert len(problems) == 1
+    assert "Hotel nights" in problems[0]
+
+
+def test_hotel_nights_fact_must_be_assumed():
+    given = TripFact(fact="Hotel nights", value="2", given_or_assumed="given")
+    problems = missing_requirements(history(*ALL_TOOLS), answer(nights_fact=given))
+    assert any("Hotel nights" in p for p in problems)
+
+
+def test_hotel_nights_fact_must_be_separate_from_days():
+    merged = TripFact(fact="Trip days and hotel nights", value="3 days, 2 nights",
+                      given_or_assumed="assumed")
+    problems = missing_requirements(history(*ALL_TOOLS), answer(nights_fact=merged))
+    assert any("Hotel nights" in p for p in problems)
+
+
+def test_hotel_nights_fact_not_required_when_user_gave_nights():
+    question = HumanMessage(
+        "I am staying in Chennai for two nights. My hotel costs ₹5,500 per night. "
+        "What can I claim?"
+    )
+    messages = history(*ALL_TOOLS, question=question)
+    assert missing_requirements(messages, answer(nights_fact=None)) == []
+
+
+def test_travel_request_step_required():
+    problems = missing_requirements(history(*ALL_TOOLS), answer(travel_request_step=False))
+    assert len(problems) == 1
+    assert "Travel Request" in problems[0]
+
+
 # --- middleware -------------------------------------------------------------
 def test_middleware_sends_back_when_a_tool_is_missing():
     response = run_guard(history("get_trip_limits", "calculate_hotel_claim"), answer())
@@ -117,6 +196,17 @@ def test_middleware_sends_back_when_a_tool_is_missing():
     assert "sum_claim_total" in rejection.text
     assert "find_approval_tier" in rejection.text
     assert rejection.tool_call_id == "final"
+
+
+def test_middleware_sends_back_when_answer_parts_are_missing():
+    incomplete = answer(fare_row=False, conveyance_row=False, nights_fact=None,
+                        travel_request_step=False)
+    response = run_guard(history(*ALL_TOOLS), incomplete)
+    assert response.structured_response is None
+    rejection = response.result[-1].text
+    assert rejection.startswith(REJECTION_PREFIX)
+    for missing in ("Travel fare", "Local conveyance", "Hotel nights", "Travel Request"):
+        assert missing in rejection
 
 
 def test_middleware_accepts_when_all_requirements_met():

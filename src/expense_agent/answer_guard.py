@@ -1,9 +1,11 @@
-"""Middleware that rejects a final ExpenseAnswer until the required tools have run.
+"""Middleware that rejects a final ExpenseAnswer until the required tools have run and
+the required parts of the answer are present.
 
 Models (especially smaller fallback models) sometimes skip a tool and do the maths
-themselves. When the model calls ExpenseAnswer, this guard checks the run's history; if
-something is missing it returns the call to the model with a message naming what to do,
-instead of accepting the answer. After MAX_SEND_BACKS rejections the answer is accepted,
+themselves, or drop parts of the answer such as the travel fare row. When the model
+calls ExpenseAnswer, this guard checks the run's history and the answer; if something
+is missing it returns the call to the model with a message naming what to do, instead
+of accepting the answer. After MAX_SEND_BACKS rejections the answer is accepted,
 so a stubborn model cannot loop forever.
 """
 
@@ -25,6 +27,14 @@ REJECTION_PREFIX = "Answer rejected."
 _HOTEL_WORDS = re.compile(r"\b(hotel|room|accommodation|per night|a night|/night)\b", re.I)
 _RUPEE_AMOUNT = re.compile(r"(₹|\brs\.?|\binr\b)\s*\d|\d[\d,]*\s*(rupees|inr)\b", re.I)
 
+# "three days" / "3-day" counts as a trip length; "per night" is a rate, not a count.
+_COUNT = r"(?:\d+|one|two|three|four|five|six|seven|eight|nine|ten)"
+_DAY_COUNT = re.compile(rf"\b{_COUNT}[- ]days?\b", re.I)
+_NIGHT_COUNT = re.compile(rf"\b{_COUNT}[- ]nights?\b", re.I)
+
+_CONVEYANCE_ROW = re.compile(r"\bconveyance\b|\blocal (travel|transport)\b", re.I)
+_FARE_ROW = re.compile(r"\b(fare|ticket|train|bus|flight|travel)\b", re.I)
+
 
 def _tool_results(messages: Sequence[AnyMessage]) -> dict[str, list[dict]]:
     """Successful tool results by tool name; results with an "error" key are left out."""
@@ -42,9 +52,43 @@ def _tool_results(messages: Sequence[AnyMessage]) -> dict[str, list[dict]]:
     return results
 
 
+def _question(messages: Sequence[AnyMessage]) -> str:
+    return next((m.text for m in messages if isinstance(m, HumanMessage)), "")
+
+
 def _user_gave_hotel_rate(messages: Sequence[AnyMessage]) -> bool:
-    question = next((m.text for m in messages if isinstance(m, HumanMessage)), "")
+    question = _question(messages)
     return bool(_HOTEL_WORDS.search(question) and _RUPEE_AMOUNT.search(question))
+
+
+def _user_gave_days_only(messages: Sequence[AnyMessage]) -> bool:
+    question = _question(messages)
+    return bool(_DAY_COUNT.search(question) and not _NIGHT_COUNT.search(question))
+
+
+def _has_fare_row(answer: ExpenseAnswer) -> bool:
+    return any(
+        _FARE_ROW.search(row.item) and not _CONVEYANCE_ROW.search(row.item)
+        for row in answer.eligible_amounts
+    )
+
+
+def _has_conveyance_row(answer: ExpenseAnswer) -> bool:
+    return any(_CONVEYANCE_ROW.search(row.item) for row in answer.eligible_amounts)
+
+
+def _has_assumed_nights_fact(answer: ExpenseAnswer) -> bool:
+    """A fact of its own for hotel nights: "Trip days and hotel nights" does not count."""
+    return any(
+        fact.given_or_assumed == "assumed"
+        and "night" in fact.fact.lower()
+        and "day" not in fact.fact.lower()
+        for fact in answer.trip_facts
+    )
+
+
+def _mentions_travel_request(answer: ExpenseAnswer) -> bool:
+    return any("travel request" in step.lower() for step in answer.next_steps)
 
 
 def _band_assumed(answer: ExpenseAnswer) -> bool:
@@ -78,6 +122,27 @@ def missing_requirements(messages: Sequence[AnyMessage], answer: ExpenseAnswer) 
         problems.append(
             'add a trip_facts entry "Other bands" (from policy) with the other_bands_line '
             "from get_trip_limits"
+        )
+
+    if not _has_fare_row(answer):
+        problems.append(
+            'add an eligible_amounts row "Travel fare" with the mode and class rule for the '
+            'distance (POL-TRV-001 §5); use "not given" as spent if the user gave no amount'
+        )
+    if not _has_conveyance_row(answer):
+        problems.append(
+            'add an eligible_amounts row "Local conveyance" with the daily limit and receipt '
+            'rule (POL-TRV-001 §6); use "not given" as spent if the user gave no amount'
+        )
+    if _user_gave_days_only(messages) and not _has_assumed_nights_fact(answer):
+        problems.append(
+            'add a separate trip_facts entry "Hotel nights" labelled "assumed" '
+            "(N days = N-1 nights, POL-EXP-002 §5)"
+        )
+    if not _mentions_travel_request(answer):
+        problems.append(
+            "add a next_steps item about the pre-trip Travel Request approved by the "
+            "reporting manager (POL-TRV-001 §4)"
         )
     return problems
 
