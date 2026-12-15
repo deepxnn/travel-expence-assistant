@@ -7,6 +7,10 @@ comes from a single model.
 A 503 (model overloaded) is usually brief, so the same model is retried first. Each
 run is checkpointed, so the retry resumes from the failed step and keeps the run's
 progress. A 429 (quota) falls back immediately.
+
+Each run (one model attempt) may make at most MAX_MODEL_CALLS_PER_RUN model calls,
+counting the policy-researcher's calls too, so a model stuck in a loop cannot burn the
+API quota.
 """
 
 import os
@@ -25,11 +29,49 @@ from expense_agent.agent import build_agent
 from expense_agent.schemas import ExpenseAnswer
 
 # Waits before each resume on the same model after a 503; one entry per extra attempt.
-OVERLOADED_RETRY_WAITS = (15, 30)
+OVERLOADED_RETRY_WAITS = (15, 30, 60)
+# Normal runs take 5-20 calls (main agent and policy-researcher together).
+MAX_MODEL_CALLS_PER_RUN = 30
 
 
 class AllModelsUnavailableError(RuntimeError):
     """Every configured model failed with a rate-limit or server error."""
+
+
+class ModelCallLimitError(RuntimeError):
+    """A run reached MAX_MODEL_CALLS_PER_RUN model calls without finishing."""
+
+    def __init__(self, model: str, calls: int) -> None:
+        super().__init__(
+            f"{model} made {calls} model calls without finishing the answer, so the run "
+            "was stopped."
+        )
+        self.model = model
+        self.calls = calls
+
+
+@dataclass
+class _CallBudget:
+    """Counts the model calls of one run, across 503 resumes."""
+
+    limit: int
+    used: int = 0
+
+    def spend(self, namespace: tuple[str, ...], chunk: dict[str, Any], model_name: str) -> None:
+        """Count a "model" update; raise once the limit is reached and the run goes on.
+
+        The limit-th call may still finish the run: a main-agent update carrying the
+        structured answer is the last one, so it is allowed through.
+        """
+        model_update = chunk.get("model")
+        if model_update is None:
+            return
+        self.used += 1
+        if self.used < self.limit:
+            return
+        finishing = not namespace and isinstance(model_update, dict) and model_update.get("structured_response")
+        if not finishing:
+            raise ModelCallLimitError(model_name, self.used)
 
 
 @dataclass
@@ -80,11 +122,14 @@ def _unavailable_status(error: Exception) -> int | None:
 
 
 def _stream_segment(
-    agent, graph_input: dict | None, config: dict, model_name: str
+    agent, graph_input: dict | None, config: dict, model_name: str, budget: _CallBudget
 ) -> Generator[RunEvent, None, ExpenseAnswer | None]:
     """Stream until the run ends or fails; return a structured answer if one was produced.
 
     graph_input=None resumes the thread from its last checkpoint instead of starting over.
+
+    Raises:
+        ModelCallLimitError: If the run uses up `budget` without finishing.
     """
     answer = None
     for namespace, chunk in agent.stream(
@@ -95,6 +140,7 @@ def _stream_segment(
         if not namespace and isinstance(model_update, dict) and model_update.get("structured_response"):
             answer = model_update["structured_response"]
         yield RunEvent("update", model_name, update=chunk, namespace=namespace)
+        budget.spend(namespace, chunk, model_name)
     return answer
 
 
@@ -108,6 +154,8 @@ def stream_with_fallback(question: str) -> Iterator[RunEvent]:
 
     Raises:
         AllModelsUnavailableError: If every model failed with a 429 or 5xx error.
+        ModelCallLimitError: If a run reaches MAX_MODEL_CALLS_PER_RUN model calls
+            without finishing. There is no fallback: a looping run is not a model outage.
     """
     chain = model_chain()
     failures: list[str] = []
@@ -118,11 +166,14 @@ def stream_with_fallback(question: str) -> Iterator[RunEvent]:
         config = {"configurable": {"thread_id": str(uuid.uuid4())}}
         graph_input: dict | None = {"messages": [HumanMessage(question)]}
         answer = None
+        budget = _CallBudget(MAX_MODEL_CALLS_PER_RUN)
         yield RunEvent("attempt", model_name)
 
         for retry in range(len(OVERLOADED_RETRY_WAITS) + 1):
             try:
-                answer = (yield from _stream_segment(agent, graph_input, config, model_name)) or answer
+                answer = (
+                    yield from _stream_segment(agent, graph_input, config, model_name, budget)
+                ) or answer
             except Exception as error:
                 status = _unavailable_status(error)
                 if status is None:

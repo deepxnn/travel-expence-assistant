@@ -44,15 +44,21 @@ class ExpenseAnswer(BaseModel):
     verdict: str = Field(
         description="One or two sentences: can the employee claim everything, and if not, what not."
     )
+    # The three lists default to empty: answers to non-trip questions often have nothing
+    # to put in them, and a model that omits a required list fails validation and retries.
     trip_facts: list[TripFact] = Field(
+        default_factory=list,
         description="Origin, destination, destination tier, trip days, hotel nights, band, "
-        "and the hotel and food limits used."
+        "and the hotel and food limits used. Empty if the question is not about a trip.",
     )
     eligible_amounts: list[EligibleAmount] = Field(
-        description="One row per expense. Use only numbers returned by the calculator tools."
+        default_factory=list,
+        description="One row per expense. Use only numbers returned by the calculator tools. "
+        "Empty if nothing was calculated.",
     )
     not_eligible_or_exceptions: list[str] = Field(
-        description="What cannot be claimed, and exceptions the employee can request, with limits."
+        default_factory=list,
+        description="What cannot be claimed, and exceptions the employee can request, with limits.",
     )
     approval: str = Field(
         description="Estimated total claim (from sum_claim_total), the claim approval tier and "
@@ -63,7 +69,7 @@ class ExpenseAnswer(BaseModel):
         description="What the employee should do now, in order, including deadlines."
     )
     sources: list[str] = Field(
-        description='Each document used, e.g. "POL-EXP-002 (food_and_accommodation_limits.md) §2, §5".'
+        description='Each document used, as Document ID and sections only, e.g. "POL-EXP-002 §2, §5".'
     )
 
     def to_markdown(self) -> str:

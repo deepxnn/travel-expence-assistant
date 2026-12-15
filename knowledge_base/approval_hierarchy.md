@@ -25,7 +25,7 @@ exceptions.
 |---------------------|--------------------------------------------------------------------|
 | Reporting Manager   | Approves Travel Requests and claims of their direct reports         |
 | Department Head     | Approves higher-value claims and **all** policy exceptions          |
-| Finance Controller  | Approves claims above ₹50,000 and claims submitted after 30 days     |
+| Finance Controller  | Approves claims above ₹50,000 and claims submitted after 30 days; final decision on appeals (see POL-FAQ-005 §3.8) |
 | Finance Team        | Verifies all claims against policy before payment                  |
 
 ## 3. Travel Request (Before Travel)

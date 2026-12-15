@@ -1,4 +1,8 @@
-"""Ask the travel & expense agent a question and print its plan, tool calls and answer.
+"""Ask the travel & expense agent questions and print its plan, tool calls and answer.
+
+With no argument, questions are read from the terminal until "exit", "quit" or Ctrl+C.
+With a question as argument, only that question is answered. Every question is a
+fresh run: the agent remembers nothing from earlier questions.
 
 Activity inside the policy-researcher subagent is shown with a "[policy-researcher]"
 prefix.
@@ -19,14 +23,16 @@ sys.stdout.reconfigure(encoding="utf-8")
 
 from expense_agent.agent import build_agent  # noqa: E402
 from expense_agent.answer_guard import REJECTION_PREFIX  # noqa: E402
-from expense_agent.runner import AllModelsUnavailableError, stream_with_fallback  # noqa: E402
+from expense_agent.runner import (  # noqa: E402
+    AllModelsUnavailableError,
+    ModelCallLimitError,
+    stream_with_fallback,
+)
 from expense_agent.schemas import ExpenseAnswer  # noqa: E402
 from expense_agent.subagents import POLICY_RESEARCHER_NAME  # noqa: E402
 
-DEFAULT_QUESTION = (
-    "I am travelling from Coimbatore to Chennai for three days. My hotel costs ₹5,500 per "
-    "night, and I have lost one of my food bills. Can I claim all my expenses?"
-)
+PROMPT = "Ask a question (or 'exit'): "
+EXIT_WORDS = {"exit", "quit"}
 FILE_TOOLS = {"ls", "read_file", "grep", "glob"}
 # write_todos is shown via the "todos" update; ExpenseAnswer is rendered at the end.
 HIDDEN_TOOLS = {"write_todos", ExpenseAnswer.__name__}
@@ -94,11 +100,8 @@ def print_update(node: str, update, prefix: str = MAIN_PREFIX) -> None:
             print_message(msg, prefix)
 
 
-def main() -> None:
-    question = " ".join(sys.argv[1:]) or DEFAULT_QUESTION
-
-    # Building the graph makes no API calls; it is only inspected here.
-    print("Graph nodes:", ", ".join(build_agent().get_graph().nodes))
+def answer_question(question: str) -> None:
+    """Run one question from scratch and print the run as it streams."""
     print(f"\nQUESTION: {question}")
 
     main_calls = subagent_calls = 0
@@ -134,6 +137,12 @@ def main() -> None:
                 print(f"\nAnswer produced by: {event.model}")
     except AllModelsUnavailableError as error:
         print(f"\n[!] {error}")
+    except ModelCallLimitError as error:
+        print(
+            f"\n[!] Sorry, I could not finish this answer: {error.model} went round in "
+            f"circles and was stopped after {error.calls} model calls. Please try again, "
+            "or ask a shorter, more specific question."
+        )
 
     # Counts completed model calls across all attempts, including discarded ones.
     print(
@@ -141,6 +150,34 @@ def main() -> None:
         f"(main agent {main_calls}, {POLICY_RESEARCHER_NAME} {subagent_calls}; "
         "free tier: 15/min, 500/day)"
     )
+
+
+def ask_loop() -> None:
+    """Answer questions typed in the terminal until exit, quit or Ctrl+C."""
+    while True:
+        try:
+            question = input(f"\n{PROMPT}").strip()
+        except (KeyboardInterrupt, EOFError):
+            print()
+            return
+        if not question:
+            continue
+        if question.casefold() in EXIT_WORDS:
+            return
+        try:
+            answer_question(question)
+        except KeyboardInterrupt:
+            print("\n[!] Interrupted.")
+            return
+
+
+def main() -> None:
+    # Building the graph makes no API calls; it is only inspected here.
+    print("Graph nodes:", ", ".join(build_agent().get_graph().nodes))
+    if len(sys.argv) > 1:
+        answer_question(" ".join(sys.argv[1:]))
+    else:
+        ask_loop()
 
 
 if __name__ == "__main__":

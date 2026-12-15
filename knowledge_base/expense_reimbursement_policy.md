@@ -28,7 +28,7 @@
 |-------------------------------|--------------|---------------------------------------------------------------|
 | Within 15 days                | On time      | None                                                          |
 | 16 to 30 days                 | Late claim   | Department Head (policy exception, see POL-APR-004)           |
-| After 30 days                 | Late claim   | Department Head **and** Finance approval (see POL-APR-004)     |
+| After 30 days                 | Late claim   | Department Head + Finance Controller approval (see POL-APR-004) |
 
 2.3 Each claim must reference the approved Travel Request for the trip (see POL-TRV-001,
 Section 4).

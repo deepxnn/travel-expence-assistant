@@ -98,5 +98,6 @@ No. Alcohol is never reimbursable (see POL-EXP-002, Section 4).
 
 ### 3.10 How long does it take to get paid?
 
-Approval usually takes 3–5 working days (POL-APR-004). Payment is made in the next payroll
+Approval usually takes 3–5 working days from submission, when the claim is complete and
+correct (POL-APR-004). Payment is made in the next payroll
 cycle after Finance verification (POL-REI-003, Section 5).

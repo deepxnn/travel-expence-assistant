@@ -17,6 +17,7 @@ from expense_agent.policy_lookup import get_trip_limits
 from expense_agent.prompts import SYSTEM_PROMPT
 from expense_agent.schemas import ExpenseAnswer
 from expense_agent.subagents import build_policy_researcher, disable_general_purpose_subagent
+from expense_agent.tool_limits import MainAgentToolLimitMiddleware
 from expense_agent.tools import (
     calculate_food_claim,
     calculate_hotel_claim,
@@ -24,6 +25,15 @@ from expense_agent.tools import (
     find_approval_tier,
     sum_claim_total,
 )
+
+
+def answer_error_message(error: Exception) -> str:
+    """Message sent back to the model when its ExpenseAnswer call cannot be parsed."""
+    return (
+        f"{ExpenseAnswer.__name__} was not accepted: {error}. Call {ExpenseAnswer.__name__} "
+        "again, on its own, exactly once, with valid fields. Leave out a list that has "
+        "nothing in it. Do not call any other tool first."
+    )
 
 
 def build_agent(model_name: str | None = None, checkpointer: Checkpointer | None = None):
@@ -48,7 +58,8 @@ def create_expense_agent(model: BaseChatModel, checkpointer: Checkpointer | None
     """Assemble the expense agent around an already-created chat model.
 
     The policy-researcher subagent reads policies from knowledge_base/ (mounted
-    read-only at "/"); the main agent does all arithmetic through the calculator tools.
+    read-only at "/"); the main agent has no file tools, gets its rules from at most
+    two researcher briefs, and does all arithmetic through the calculator tools.
     """
     # virtual_mode confines all file access to knowledge_base/, exposed to the agent as "/".
     backend = FilesystemBackend(root_dir=str(KNOWLEDGE_BASE_DIR), virtual_mode=True)
@@ -70,9 +81,10 @@ def create_expense_agent(model: BaseChatModel, checkpointer: Checkpointer | None
         backend=backend,
         permissions=read_only,
         # deepagents 0.7.46 does not include write_todos by default.
-        middleware=[TodoListMiddleware(), AnswerGuardMiddleware()],
+        # Main agent only: subagents do not inherit this list unless they are forks.
+        middleware=[TodoListMiddleware(), AnswerGuardMiddleware(), MainAgentToolLimitMiddleware()],
         # Explicit ToolStrategy: auto-detection picks ProviderStrategy only for "gemini-3*"
         # names, so fallback models would otherwise answer through different mechanisms.
-        response_format=ToolStrategy(ExpenseAnswer),
+        response_format=ToolStrategy(ExpenseAnswer, handle_errors=answer_error_message),
         checkpointer=checkpointer,
     )
