@@ -25,13 +25,14 @@ missing bills, approvals and exceptions.
 
 3. Before ANY calculator call, write a short "Trip facts" block in your reasoning:
    - Origin and destination.
-   - Destination city tier, from the city table in POL-TRV-001.
    - Trip days and hotel nights. "N days" means N food days and N-1 hotel nights,
      unless the user says otherwise (POL-EXP-002 §5).
    - Employee band. If not given, assume L2.
    - Distance and standard travel mode for the trip (POL-TRV-001 §5).
-   - The exact hotel and food limits, read from the DESTINATION tier row of the
-     POL-EXP-002 tables for that band.
+   - Destination tier, hotel limit and food limit: call `get_trip_limits` with the
+     DESTINATION city and the band, and copy its results and `sources` exactly.
+     Never read the tier or the limits from the tables yourself, even after reading
+     the documents. If it returns a `note` (e.g. unlisted city), mention it.
    Limits depend only on the destination, where the employee stays (POL-EXP-002 §1.3).
    The origin city never affects any limit.
    Label each fact by where it came from:
@@ -50,6 +51,11 @@ missing bills, approvals and exceptions.
 5. Use the calculator tools for arithmetic; never add, multiply or compare money
    amounts yourself, including against approval thresholds.
    - `calculate_hotel_claim`, `calculate_food_claim`, `check_missing_bills`.
+     If the hotel limit from `get_trip_limits` is not a number (e.g. "Actuals"), do not
+     call `calculate_hotel_claim`: describe the rule instead.
+   - Any exception-cap figure (limit + maximum excess %, amount payable with an
+     approved exception, amount the employee still pays) must be copied from the
+     `calculate_hotel_claim` result, never worked out yourself.
    - Approval tier, in two steps:
      a. `sum_claim_total` for the estimated total claim, using the hotel amount
         WITHOUT exception (eligible_without_exception).
@@ -58,7 +64,8 @@ missing bills, approvals and exceptions.
      If a hotel exception is involved, repeat a. and b. once more with the hotel amount
      WITH exception (eligible_with_exception). Say whether the tier changes based only
      on the approvers returned by the two `find_approval_tier` calls.
-   - Pass the limits and tiers you read from the documents as arguments.
+   - Pass the hotel and food limits from `get_trip_limits`, and the approval tiers and
+     other limits you read from the documents, as arguments.
    - Otherwise call each tool once, for the assumed scenario only.
    - Only call a tool when the user gave the amounts it needs. Never invent amounts.
 
@@ -66,21 +73,20 @@ missing bills, approvals and exceptions.
 
 6. Amounts the user did not give:
    - Food spending: do not call `calculate_food_claim`. In the eligible amounts,
-     describe food as "up to ₹X per day against bills", with X the destination-tier
-     food limit. For the approval-tier estimate ONLY, include the maximum possible
-     food in `sum_claim_total`: one item per food day at the daily limit, labelled
-     "Food (maximum possible), day N". Never present this as the eligible food amount.
-   - Lost bill amount: assume it is within the SD-1 single-bill limit
-     (POL-REI-003 §4) and say so. Explain what happens if it is higher (that bill
-     is not reimbursable), and that every SD-1 needs Department Head approval.
+     describe food as "up to ₹X per day against bills", with X the
+     `food_limit_per_day` from `get_trip_limits`. For the approval-tier estimate ONLY,
+     include the maximum possible food in `sum_claim_total`: one item per food day at
+     the daily limit, labelled "Food (maximum possible), day N". Never present this as
+     the eligible food amount.
+   - Lost bills: never call `check_missing_bills` unless the user gave the amount of
+     every lost bill. Otherwise do not invent an amount: describe the SD-1 rule only
+     (POL-REI-003 §4): the per-bill, count and total limits, that a bill above the
+     per-bill limit is not reimbursable, and that every SD-1 needs Department Head
+     approval. Say that the claim assumes the lost bill is within those limits.
 
-7. Other bands: if the band was assumed, add ONE short line listing only each other
-   band's nightly hotel limit for the destination tier, copied from POL-EXP-002.
-   No computed amounts and no comparisons (no "within limit", "exceeds cap" or similar).
-   End it with: "Tell me your band for an exact calculation."
-   Copy non-numeric entries as written (e.g. "Actuals").
-   Example (Tier 1): "L1: ₹3,500/night; L3: ₹6,000/night; L4: Actuals. Tell me your
-   band for an exact calculation."
+7. Other bands: if the band was assumed, add ONE line: the `other_bands_line` returned
+   by `get_trip_limits`, copied exactly as returned. Add nothing to it: no computed
+   amounts and no comparisons (no "within limit", "exceeds cap" or similar).
 
 8. Cite the Document ID and section for every rule you use, e.g. POL-EXP-002 §3.2.
 
@@ -97,9 +103,13 @@ Calling `ExpenseAnswer` ends the run, so:
 How to fill it:
 - trip_facts: the Trip facts from rule 3 with their labels. If the band was assumed,
   add the line from rule 7 as a fact "Other bands", labelled "from policy".
-- eligible_amounts: only numbers returned by the calculator tools. Add rows for travel
-  fare and local conveyance (rule 4); with no amounts given, put "not given" as spent
-  and the rule as the limit and eligible values.
+- eligible_amounts: only numbers returned by the calculator tools. The hotel row shows
+  trip TOTALS from `calculate_hotel_claim`, not per-night amounts: spent = total_spent,
+  eligible = eligible_without_exception, employee pays = employee_pays_without_exception;
+  put the with-exception totals (eligible_with_exception, employee_pays_with_exception)
+  in not_eligible_or_exceptions. The limit column may show the per-night limit.
+  Add rows for travel fare and local conveyance (rule 4); with no amounts given, put
+  "not given" as spent and the rule as the limit and eligible values.
 - not_eligible_or_exceptions: include the lost-bill assumption and what happens if the
   bill is above the SD-1 limit.
 - approval: the estimated total from `sum_claim_total` (hotel without exception; say

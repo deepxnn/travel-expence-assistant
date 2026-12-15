@@ -3,19 +3,29 @@
 Fallback is per run, not per model call: if a model fails mid-run, the attempt is
 discarded and the question restarts from scratch on the next model, so every answer
 comes from a single model.
+
+A 503 (model overloaded) is usually brief, so the same model is retried first. Each
+run is checkpointed, so the retry resumes from the failed step and keeps the run's
+progress. A 429 (quota) falls back immediately.
 """
 
 import os
-from collections.abc import Iterator
+import time
+import uuid
+from collections.abc import Generator, Iterator
 from dataclasses import dataclass
 from typing import Any, Literal
 
 from dotenv import load_dotenv
 from langchain.messages import HumanMessage
 from langchain_google_genai.chat_models import GoogleAPIError, GoogleRateLimitError
+from langgraph.checkpoint.memory import InMemorySaver
 
 from expense_agent.agent import build_agent
 from expense_agent.schemas import ExpenseAnswer
+
+# Waits before each resume on the same model after a 503; one entry per extra attempt.
+OVERLOADED_RETRY_WAITS = (15, 30)
 
 
 class AllModelsUnavailableError(RuntimeError):
@@ -29,16 +39,19 @@ class RunEvent:
     kind:
         "attempt"  - a run is starting; `model` is the model used.
         "update"   - a LangGraph stream update; `update` is {node_name: node_update}.
+        "retry"    - `model` failed with HTTP `status_code`; the run resumes from the
+                     failed step on the same model after `wait_seconds`.
         "fallback" - `model` failed with HTTP `status_code`; `next_model` is tried next.
         "done"     - the run finished; `model` produced `answer` (None if the model
                      ended without a structured answer).
     """
 
-    kind: Literal["attempt", "update", "fallback", "done"]
+    kind: Literal["attempt", "update", "retry", "fallback", "done"]
     model: str
     update: dict[str, Any] | None = None
     status_code: int | None = None
     next_model: str | None = None
+    wait_seconds: int | None = None
     answer: ExpenseAnswer | None = None
 
 
@@ -63,11 +76,30 @@ def _unavailable_status(error: Exception) -> int | None:
     return None
 
 
+def _stream_segment(
+    agent, graph_input: dict | None, config: dict, model_name: str
+) -> Generator[RunEvent, None, ExpenseAnswer | None]:
+    """Stream until the run ends or fails; return a structured answer if one was produced.
+
+    graph_input=None resumes the thread from its last checkpoint instead of starting over.
+    """
+    answer = None
+    for chunk in agent.stream(graph_input, config, stream_mode="updates"):
+        # ToolStrategy puts the parsed answer in the "model" node's update.
+        model_update = chunk.get("model")
+        if isinstance(model_update, dict) and model_update.get("structured_response"):
+            answer = model_update["structured_response"]
+        yield RunEvent("update", model_name, update=chunk)
+    return answer
+
+
 def stream_with_fallback(question: str) -> Iterator[RunEvent]:
     """Answer `question`, yielding each stream update as it happens.
 
-    Tries each model from `model_chain()` in order. A 429 or 5xx error restarts the
-    question on the next model; any other error propagates unchanged.
+    Tries each model from `model_chain()` in order. A 503 resumes the run on the same
+    model from the failed step, after each wait in OVERLOADED_RETRY_WAITS, then falls
+    back; a 429 or other 5xx error falls back to the next model at once. A fallback
+    always restarts from scratch. Any other error propagates unchanged.
 
     Raises:
         AllModelsUnavailableError: If every model failed with a 429 or 5xx error.
@@ -76,27 +108,33 @@ def stream_with_fallback(question: str) -> Iterator[RunEvent]:
     failures: list[str] = []
 
     for index, model_name in enumerate(chain):
-        yield RunEvent("attempt", model_name)
-        agent = build_agent(model_name)
+        # A new agent, checkpointer and thread per model, so a fallback shares no state.
+        agent = build_agent(model_name, checkpointer=InMemorySaver())
+        config = {"configurable": {"thread_id": str(uuid.uuid4())}}
+        graph_input: dict | None = {"messages": [HumanMessage(question)]}
         answer = None
-        try:
-            for chunk in agent.stream({"messages": [HumanMessage(question)]}, stream_mode="updates"):
-                # ToolStrategy puts the parsed answer in the "model" node's update.
-                model_update = chunk.get("model")
-                if isinstance(model_update, dict) and model_update.get("structured_response"):
-                    answer = model_update["structured_response"]
-                yield RunEvent("update", model_name, update=chunk)
-        except Exception as error:
-            status = _unavailable_status(error)
-            if status is None:
-                raise
-            failures.append(f"{model_name} ({status})")
-            next_model = chain[index + 1] if index + 1 < len(chain) else None
-            yield RunEvent("fallback", model_name, status_code=status, next_model=next_model)
-            continue
+        yield RunEvent("attempt", model_name)
 
-        yield RunEvent("done", model_name, answer=answer)
-        return
+        for retry in range(len(OVERLOADED_RETRY_WAITS) + 1):
+            try:
+                answer = (yield from _stream_segment(agent, graph_input, config, model_name)) or answer
+            except Exception as error:
+                status = _unavailable_status(error)
+                if status is None:
+                    raise
+                if status == 503 and retry < len(OVERLOADED_RETRY_WAITS):
+                    wait = OVERLOADED_RETRY_WAITS[retry]
+                    yield RunEvent("retry", model_name, status_code=status, wait_seconds=wait)
+                    time.sleep(wait)
+                    graph_input = None  # resume from the last checkpoint
+                    continue
+                failures.append(f"{model_name} ({status})")
+                next_model = chain[index + 1] if index + 1 < len(chain) else None
+                yield RunEvent("fallback", model_name, status_code=status, next_model=next_model)
+                break
+
+            yield RunEvent("done", model_name, answer=answer)
+            return
 
     raise AllModelsUnavailableError(
         "All models are unavailable: " + ", ".join(failures) + ". Try again in a minute."

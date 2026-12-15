@@ -1,7 +1,6 @@
 """Construction of the travel & expense Deep Agent."""
 
 import os
-from pathlib import Path
 
 from deepagents import create_deep_agent
 from deepagents.backends import FilesystemBackend
@@ -10,7 +9,11 @@ from dotenv import load_dotenv
 from langchain.agents.middleware import TodoListMiddleware
 from langchain.agents.structured_output import ToolStrategy
 from langchain.chat_models import init_chat_model
+from langgraph.types import Checkpointer
 
+from expense_agent.answer_guard import AnswerGuardMiddleware
+from expense_agent.paths import KNOWLEDGE_BASE_DIR
+from expense_agent.policy_lookup import get_trip_limits
 from expense_agent.prompts import SYSTEM_PROMPT
 from expense_agent.schemas import ExpenseAnswer
 from expense_agent.tools import (
@@ -21,10 +24,8 @@ from expense_agent.tools import (
     sum_claim_total,
 )
 
-KNOWLEDGE_BASE_DIR = Path(__file__).resolve().parents[2] / "knowledge_base"
 
-
-def build_agent(model_name: str | None = None):
+def build_agent(model_name: str | None = None, checkpointer: Checkpointer | None = None):
     """Return the expense agent as a compiled LangGraph graph.
 
     The agent reads policies from knowledge_base/ (mounted read-only at "/") and does
@@ -32,6 +33,7 @@ def build_agent(model_name: str | None = None):
 
     Args:
         model_name: Gemini model to use; defaults to the GEMINI_MODEL env var.
+        checkpointer: Optional checkpointer, so a failed run can be resumed on its thread.
     """
     load_dotenv()
     model = init_chat_model(
@@ -49,6 +51,7 @@ def build_agent(model_name: str | None = None):
     return create_deep_agent(
         model=model,
         tools=[
+            get_trip_limits,
             calculate_hotel_claim,
             calculate_food_claim,
             check_missing_bills,
@@ -59,8 +62,9 @@ def build_agent(model_name: str | None = None):
         backend=backend,
         permissions=read_only,
         # deepagents 0.7.46 does not include write_todos by default.
-        middleware=[TodoListMiddleware()],
+        middleware=[TodoListMiddleware(), AnswerGuardMiddleware()],
         # Explicit ToolStrategy: auto-detection picks ProviderStrategy only for "gemini-3*"
         # names, so fallback models would otherwise answer through different mechanisms.
         response_format=ToolStrategy(ExpenseAnswer),
+        checkpointer=checkpointer,
     )

@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).parent / "src"))
 sys.stdout.reconfigure(encoding="utf-8")
 
 from expense_agent.agent import build_agent  # noqa: E402
+from expense_agent.answer_guard import REJECTION_PREFIX  # noqa: E402
 from expense_agent.runner import AllModelsUnavailableError, stream_with_fallback  # noqa: E402
 from expense_agent.schemas import ExpenseAnswer  # noqa: E402
 
@@ -49,7 +50,9 @@ def print_message(msg) -> None:
             label = "FILE" if call["name"] in FILE_TOOLS else "TOOL"
             print(f"\n  {label} CALL  {call['name']}({json.dumps(call['args'], ensure_ascii=False)})")
     elif msg.type == "tool":
-        if msg.name not in HIDDEN_TOOLS:
+        if msg.text.startswith(REJECTION_PREFIX):
+            print(f"\n  [guard] {short(msg.text, 500)}")
+        elif msg.name not in HIDDEN_TOOLS:
             print(f"  RESULT  {msg.name} -> {short(msg.text)}")
     elif msg.type == "ai" and msg.text:
         print(f"\n  MODEL TEXT  {short(msg.text, 500)}")
@@ -96,6 +99,11 @@ def main() -> None:
                     if node == "model":
                         model_calls += 1
                     print_update(node, update)
+            elif event.kind == "retry":
+                print(
+                    f"\n[!] {event.model} busy ({event.status_code}), "
+                    f"retrying in {event.wait_seconds}s"
+                )
             elif event.kind == "fallback":
                 if event.next_model:
                     print(
