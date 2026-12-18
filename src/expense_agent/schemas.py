@@ -80,8 +80,13 @@ class ExpenseAnswer(BaseModel):
         description='Each document used, as Document ID and sections only, e.g. "POL-EXP-002 §2, §5".'
     )
 
-    def to_markdown(self) -> str:
-        """Render the answer as markdown sections."""
+    def to_markdown(self, include_sources: bool = True) -> str:
+        """Render the answer as markdown sections.
+
+        Args:
+            include_sources: False leaves out the Sources section, for a caller (the web
+                UI) that renders the sources itself.
+        """
 
         def bullets(items: list[str]) -> list[str]:
             return [f"- {_strip_marker(item)}" for item in items] or ["- None"]
@@ -104,5 +109,6 @@ class ExpenseAnswer(BaseModel):
         lines += ["", "## Approval process", self.approval]
         lines += ["", "## Next steps"]
         lines += [f"{n}. {_strip_marker(step)}" for n, step in enumerate(self.next_steps, start=1)]
-        lines += ["", "## Sources", *bullets(self.sources)]
+        if include_sources:
+            lines += ["", "## Sources", *bullets(self.sources)]
         return "\n".join(lines)

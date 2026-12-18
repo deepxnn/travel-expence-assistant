@@ -92,6 +92,14 @@ def test_unknown_trip_fact_is_labelled_not_given():
     assert "- **Distance:** unknown (not given)" in answer.to_markdown()
 
 
+def test_sources_section_can_be_left_out():
+    answer = ANSWER.model_copy(update={"sources": ["POL-TRV-001 §3"]})
+    assert "## Sources\n- POL-TRV-001 §3" in answer.to_markdown()
+    without = answer.to_markdown(include_sources=False)
+    assert "## Sources" not in without
+    assert without.startswith("## Verdict")
+
+
 def test_not_given_value_with_not_given_label_is_shown_once():
     facts = [
         TripFact(fact="Distance", value="Not given", given_or_assumed="not given"),

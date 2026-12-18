@@ -170,6 +170,90 @@ def list_policy_documents() -> list[PolicyDocument]:
     return sorted(documents, key=lambda doc: doc.document_id.rsplit("-", 1)[-1])
 
 
+def find_policy_document(document_id: str) -> PolicyDocument:
+    """The policy document with this Document ID, e.g. "POL-TRV-001".
+
+    Only documents found by `list_policy_documents` can be returned, so the ID can
+    never select the README or a path outside the knowledge base.
+
+    Raises:
+        PolicyParseError: If no policy document has this ID.
+    """
+    wanted = document_id.strip().upper()
+    for document in list_policy_documents():
+        if document.document_id.upper() == wanted:
+            return document
+    raise PolicyParseError(f"no policy document with Document ID '{document_id}'")
+
+
+def read_policy_document(document_id: str) -> str:
+    """The markdown of a policy document, without its "# Title" line.
+
+    Read from disk on every call, so the current version is always shown.
+
+    Raises:
+        PolicyParseError: If no policy document has this ID.
+    """
+    document = find_policy_document(document_id)
+    text = _read(document.file_name)
+    # The caller shows the title itself, so the document's own heading would repeat it.
+    return _TITLE.sub("", text, count=1).lstrip()
+
+
+_SECTION = re.compile(r"§\s*(\d+(?:\.\d+)*)")
+
+
+@dataclass(frozen=True)
+class SourceGroup:
+    """One cited policy document with every section cited from it."""
+
+    document: PolicyDocument
+    sections: tuple[str, ...]  # e.g. ("§3", "§3.2", "§10")
+
+    @property
+    def label(self) -> str:
+        """E.g. "POL-TRV-001 (Domestic Travel Policy): §3, §4"."""
+        name = f"{self.document.document_id} ({self.document.title})"
+        return f"{name}: {', '.join(self.sections)}" if self.sections else name
+
+
+def group_sources(sources: list[str]) -> tuple[list[SourceGroup], list[str]]:
+    """Group source strings such as "POL-EXP-002 §2, §5" by policy document.
+
+    The sections after each Document ID, up to the next ID, belong to that document.
+    Sections are deduplicated and sorted numerically (§3 < §3.2 < §10).
+
+    Returns:
+        The groups, in Document ID number order, and the source strings that name no
+        policy document, unchanged.
+    """
+    documents = {doc.document_id: doc for doc in list_policy_documents()}
+    sections: dict[str, set[str]] = {}
+    unmatched: list[str] = []
+    id_pattern = re.compile("|".join(re.escape(doc_id) for doc_id in documents))
+
+    for source in sources:
+        matches = list(id_pattern.finditer(source)) if documents else []
+        if not matches:
+            unmatched.append(source)
+            continue
+        for index, match in enumerate(matches):
+            end = matches[index + 1].start() if index + 1 < len(matches) else len(source)
+            found = sections.setdefault(match.group(), set())
+            found.update(_SECTION.findall(source[match.end():end]))
+
+    groups = [
+        SourceGroup(
+            documents[doc_id],
+            tuple(f"§{s}" for s in sorted(found, key=lambda s: tuple(map(int, s.split("."))))),
+        )
+        for doc_id, found in sections.items()
+    ]
+    order = list(documents)
+    groups.sort(key=lambda group: order.index(group.document.document_id))
+    return groups, unmatched
+
+
 @tool
 def get_trip_limits(destination_city: str, band: str) -> dict:
     """Look up the destination city's tier and the hotel and food limits for a band.

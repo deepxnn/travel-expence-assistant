@@ -3,6 +3,10 @@
 Each question is a fresh agent run; earlier questions and answers stay on the page for
 the browser session only.
 
+The agent runs in a background thread (expense_agent.background_run) that never
+touches Streamlit. A fragment polls its events every second, so the sidebar, the
+policy dialog and earlier answers keep working while a question is answered.
+
 Nothing is cached across reruns (no st.cache_resource): every question builds a new
 agent, so with runOnSave (.streamlit/config.toml) a saved change to app.py or any
 src/expense_agent module applies to the next question without a restart.
@@ -14,7 +18,7 @@ Usage:
 import json
 import logging
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import streamlit as st
@@ -25,7 +29,15 @@ SRC_DIR = str(Path(__file__).parent / "src")
 if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
-from expense_agent.policy_lookup import list_policy_documents  # noqa: E402
+from expense_agent.background_run import RunStore  # noqa: E402
+from expense_agent.policy_lookup import (  # noqa: E402
+    PolicyDocument,
+    PolicyParseError,
+    find_policy_document,
+    group_sources,
+    list_policy_documents,
+    read_policy_document,
+)
 from expense_agent.run_trace import RunTrace, friendly_error  # noqa: E402
 from expense_agent.runner import (  # noqa: E402
     AllModelsUnavailableError,
@@ -35,76 +47,214 @@ from expense_agent.runner import (  # noqa: E402
 )
 
 TODO_ICON = {"completed": "✅", "in_progress": "⏳", "pending": "⬜"}
+TURNS_KEY = "turns"
+# The turn whose background run is in progress.
+ACTIVE_KEY = "active_turn"
+# A question the user asked to run again, started by the next full run.
+RUN_AGAIN_KEY = "run_again"
+# Document ID of the policy dialog to show; cleared when the dialog is closed.
+OPEN_POLICY_KEY = "open_policy"
+PROGRESS_POLL_SECONDS = 1
+POLICY_BODY_HEIGHT = 480
+# Containers whose key starts with this show their policy buttons as a tight text list.
+POLICY_LIST_KEY = "policy-list"
+# Tertiary buttons keep a minimum height and their own font size, which no Streamlit
+# option changes; this makes them sit like lines of a bullet list in the body font.
+POLICY_LIST_CSS = f"""<style>
+[class*="st-key-{POLICY_LIST_KEY}"] button {{
+    min-height: 0;
+    padding: 0;
+    font-size: inherit;
+    line-height: 1.6;
+    text-align: left;
+}}
+[class*="st-key-{POLICY_LIST_KEY}"] button p {{ font-size: inherit; }}
+</style>"""
 
 logger = logging.getLogger(__name__)
 
 
 @dataclass
 class Turn:
+    """One question and what is known about its run so far."""
+
     question: str
-    trace: RunTrace
-    error: str | None
+    store: RunStore
+    trace: RunTrace = field(default_factory=RunTrace)
+    progress: list[str] = field(default_factory=list)
+    error: str | None = None
+    interrupted: bool = False
+    # Number of store events already applied to `trace`.
+    applied: int = 0
+
+
+def show_markdown(body: str) -> None:
+    """st.markdown without the link icons Streamlit adds next to headings."""
+    st.markdown(body, anchors=False)
+
+
+# --- Policy dialog -------------------------------------------------------------------
+
+
+def request_policy(document_id: str) -> None:
+    """Button callback: show this policy; a later click just replaces the request."""
+    st.session_state[OPEN_POLICY_KEY] = document_id
+
+
+def close_policy() -> None:
+    st.session_state.pop(OPEN_POLICY_KEY, None)
+
+
+def policy_button(doc: PolicyDocument, label: str, key: str) -> None:
+    st.button(label, key=key, type="tertiary", on_click=request_policy, args=(doc.document_id,))
+
+
+def render_policy_dialog() -> None:
+    """Show the requested policy, if any. The only place a dialog is opened."""
+    document_id = st.session_state.get(OPEN_POLICY_KEY)
+    if not document_id:
+        return
+    try:
+        doc = find_policy_document(document_id)
+        body = read_policy_document(document_id)
+    except PolicyParseError:
+        close_policy()
+        st.toast(f"Policy document {document_id} could not be opened.")
+        return
+
+    def content() -> None:
+        st.caption(f"Document ID: **{doc.document_id}** · `{doc.file_name}`")
+        with st.container(height=POLICY_BODY_HEIGHT):
+            show_markdown(body)
+        # The click reruns only the dialog; a full rerun without the request closes it.
+        if st.button("Close", key="close-policy", on_click=close_policy):
+            st.rerun()
+
+    st.dialog(doc.title, width="large", on_dismiss=close_policy)(content)()
+
+
+# --- Sidebar ---------------------------------------------------------------------------
 
 
 def render_sidebar() -> None:
     with st.sidebar:
-        st.header("About")
-        st.markdown(
+        st.header("About", anchor=False)
+        show_markdown(
             "Answers questions about travel policy, hotel and food limits, reimbursement, "
-            "missing bills, approvals and exceptions, using these policies:"
+            "missing bills, approvals and exceptions, using these policies (click one to "
+            "read it):"
         )
-        st.markdown(
-            "\n".join(f"- **{doc.document_id}**: {doc.title}" for doc in list_policy_documents())
-        )
-        st.markdown(
+        with st.container(key=f"{POLICY_LIST_KEY}-sidebar", gap=None):
+            for doc in list_policy_documents():
+                label = f"• **{doc.document_id}**: {doc.title}"
+                policy_button(doc, label, key=f"sidebar-{doc.document_id}")
+        show_markdown(
             "Amounts are calculated by tested code, not by the AI model. The model reads the "
             "policies and decides which calculations to run."
         )
-        st.header("Models")
+        st.header("Models", anchor=False)
         st.caption("Tried in this order; the next one is used if a model is unavailable.")
-        st.markdown("\n".join(f"{n}. `{name}`" for n, name in enumerate(model_chain(), start=1)))
+        show_markdown("\n".join(f"{n}. `{name}`" for n, name in enumerate(model_chain(), start=1)))
 
 
-def run_question(question: str) -> Turn:
-    """Run the agent on `question`, showing live progress in a status box."""
-    trace = RunTrace()
-    with st.status("Working on your question ...", expanded=True) as status:
-        try:
-            for event in stream_with_fallback(question):
-                for line in trace.add(event):
-                    status.write(line)
-                    status.update(label=line)
-        except Exception as error:
+# --- Running a question ----------------------------------------------------------------
+
+
+def start_run(question: str) -> None:
+    store = RunStore(question)
+    st.session_state[ACTIVE_KEY] = Turn(question, store)
+    store.start(stream_with_fallback)
+
+
+def sync_turn(turn: Turn) -> bool:
+    """Apply the run's new events to `turn`; True once the run has ended."""
+    snapshot = turn.store.snapshot(turn.applied)
+    turn.applied += len(snapshot.events)
+    for event in snapshot.events:
+        turn.progress += turn.trace.add(event)
+    if snapshot.done:
+        if snapshot.error is not None:
             # Expected failures need no traceback; anything else is logged for the developer.
-            if not isinstance(error, (AllModelsUnavailableError, ModelCallLimitError)):
-                logger.exception("Agent run failed")
-            status.update(label="Could not finish the answer", state="error", expanded=False)
-            return Turn(question, trace, friendly_error(error))
-        status.update(
-            label=f"Done ({trace.model_calls} model calls)", state="complete", expanded=False
+            if not isinstance(snapshot.error, (AllModelsUnavailableError, ModelCallLimitError)):
+                logger.error("Agent run failed", exc_info=snapshot.error)
+            turn.error = friendly_error(snapshot.error)
+        return True
+    turn.interrupted = snapshot.interrupted
+    return snapshot.interrupted
+
+
+@st.fragment(run_every=PROGRESS_POLL_SECONDS)
+def render_active_turn() -> None:
+    """Live progress of the running question; moves it into the history when it ends."""
+    turn: Turn | None = st.session_state.get(ACTIVE_KEY)
+    if turn is None:
+        return
+    if sync_turn(turn):
+        st.session_state[TURNS_KEY].append(turn)
+        del st.session_state[ACTIVE_KEY]
+        # A full rerun draws the answer in the history, re-enables the chat input and,
+        # by no longer calling this fragment, stops the polling.
+        st.rerun()
+    label = turn.progress[-1] if turn.progress else "Working on your question ..."
+    with st.status(label, expanded=True):
+        for line in turn.progress:
+            show_markdown(line)
+
+
+def request_run_again(number: int) -> None:
+    """Button callback: take a failed question out of the history and ask it again."""
+    turn = st.session_state[TURNS_KEY].pop(number)
+    st.session_state[RUN_AGAIN_KEY] = turn.question
+
+
+# --- Answers ---------------------------------------------------------------------------
+
+
+def render_reply(turn: Turn, number: int, running: bool) -> None:
+    """Show a finished turn; `number` keeps widget keys unique."""
+    if turn.interrupted or turn.error:
+        if turn.interrupted:
+            st.warning("This question was interrupted before the answer was finished.")
+        else:
+            st.error(turn.error)
+        st.button(
+            "Run again",
+            key=f"run-again-{number}",
+            on_click=request_run_again,
+            args=(number,),
+            disabled=running,
         )
-    return Turn(question, trace, None)
-
-
-def render_reply(turn: Turn) -> None:
-    """Show the answer (or error) and how it was worked out."""
-    if turn.error:
-        st.error(turn.error)
     elif turn.trace.answer is None:
         st.warning("The model finished without a structured answer. Please try again.")
     else:
-        st.markdown(turn.trace.answer.to_markdown())
+        show_markdown(turn.trace.answer.to_markdown(include_sources=False))
+        render_sources(turn.trace.answer.sources, number)
     if turn.trace.model:
         render_working(turn.trace)
 
 
+def render_sources(sources: list[str], number: int) -> None:
+    """The answer's Sources section: one clickable line per policy document."""
+    groups, other = group_sources(sources)
+    show_markdown("## Sources")
+    if not groups and not other:
+        show_markdown("- None")
+    with st.container(key=f"{POLICY_LIST_KEY}-sources-{number}", gap=None):
+        for group in groups:
+            doc = group.document
+            label = f"• **{doc.document_id}**{group.label.removeprefix(doc.document_id)}"
+            policy_button(doc, label, key=f"source-{number}-{doc.document_id}")
+    if other:
+        show_markdown("\n".join(f"- {source}" for source in other))
+
+
 def render_working(trace: RunTrace) -> None:
     with st.expander("How I worked it out"):
-        st.markdown(f"**Model used:** `{trace.model}`  \n**Model calls:** {trace.model_calls}")
+        show_markdown(f"**Model used:** `{trace.model}`  \n**Model calls:** {trace.model_calls}")
 
-        st.markdown("**Plan**")
+        show_markdown("**Plan**")
         if trace.todos:
-            st.markdown(
+            show_markdown(
                 "\n".join(
                     f"- {TODO_ICON.get(todo.get('status'), '•')} {todo.get('content', '')}"
                     for todo in trace.todos
@@ -113,45 +263,60 @@ def render_working(trace: RunTrace) -> None:
         else:
             st.caption("No plan was written.")
 
-        st.markdown("**Policy research**")
+        show_markdown("**Policy research**")
         if trace.documents_read:
-            st.markdown("\n".join(f"- {line}" for line in trace.documents_read))
+            show_markdown("\n".join(f"- {line}" for line in trace.documents_read))
         else:
             st.caption("No policy documents were read.")
         for number, brief in enumerate(trace.briefs, start=1):
             label = "Policy-researcher brief" + (f" {number}" if len(trace.briefs) > 1 else "")
             with st.expander(label):
-                st.markdown(brief)
+                show_markdown(brief)
 
-        st.markdown("**Lookups and calculations**")
+        show_markdown("**Lookups and calculations**")
         if not trace.calculator_calls:
             st.caption("No calculator tools were called.")
         for number, call in enumerate(trace.calculator_calls, start=1):
-            st.markdown(f"{number}. `{call.name}`")
+            show_markdown(f"{number}. `{call.name}`")
             st.code(json.dumps(call.args, ensure_ascii=False, indent=2), language="json")
             st.code(call.result if call.result is not None else "(no result)", language=None)
 
 
+# --- Page ------------------------------------------------------------------------------
+
+
 def main() -> None:
     st.set_page_config(page_title="Travel & Expense Assistant")
-    st.title("Travel & Expense Assistant")
+    st.html(POLICY_LIST_CSS)
+    st.title("Travel & Expense Assistant", anchor=False)
     st.caption("Almost Done Technologies Pvt. Ltd.: answers from the company's travel and expense policies")
     render_sidebar()
 
-    turns: list[Turn] = st.session_state.setdefault("turns", [])
-    for turn in turns:
-        with st.chat_message("user"):
-            st.markdown(turn.question)
-        with st.chat_message("assistant"):
-            render_reply(turn)
+    turns: list[Turn] = st.session_state.setdefault(TURNS_KEY, [])
+    running = ACTIVE_KEY in st.session_state
+    question = st.chat_input(
+        "Wait for the current answer ..." if running else "Ask about travel, limits, claims or approvals",
+        disabled=running,
+    )
+    question = question or st.session_state.pop(RUN_AGAIN_KEY, None)
+    if question and not running:
+        start_run(question)
+        # Redraw with the new question shown and the chat input disabled.
+        st.rerun()
 
-    if question := st.chat_input("Ask about travel, limits, claims or approvals"):
+    for number, turn in enumerate(turns):
         with st.chat_message("user"):
-            st.markdown(question)
+            show_markdown(turn.question)
         with st.chat_message("assistant"):
-            turn = run_question(question)
-            render_reply(turn)
-        turns.append(turn)
+            render_reply(turn, number, running)
+
+    if running:
+        with st.chat_message("user"):
+            show_markdown(st.session_state[ACTIVE_KEY].question)
+        with st.chat_message("assistant"):
+            render_active_turn()
+
+    render_policy_dialog()
 
 
 if __name__ == "__main__":

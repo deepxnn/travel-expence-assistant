@@ -1,10 +1,20 @@
-"""Tests for get_trip_limits, run against the real knowledge_base/ documents.
+"""Tests for get_trip_limits and the policy document helpers, run against the real
+knowledge_base/ documents.
 
 The expected values come from POL-TRV-001 §3 and POL-EXP-002 §2 and §4; if those
 documents change, these tests should change with them.
 """
 
-from expense_agent.policy_lookup import get_trip_limits, list_policy_documents
+import pytest
+
+from expense_agent.policy_lookup import (
+    PolicyParseError,
+    find_policy_document,
+    get_trip_limits,
+    group_sources,
+    list_policy_documents,
+    read_policy_document,
+)
 
 
 def lookup(city: str, band: str) -> dict:
@@ -69,3 +79,55 @@ def test_policy_documents_are_listed_in_id_order_without_the_readme():
     assert documents[0].title == "Domestic Travel Policy"
     assert documents[0].file_name == "travel_policy.md"
     assert "README.md" not in {d.file_name for d in documents}
+
+
+def test_document_id_resolves_to_its_file_ignoring_case_and_spaces():
+    document = find_policy_document(" pol-rei-003 ")
+    assert document.file_name == "expense_reimbursement_policy.md"
+    assert document.title == "Expense Reimbursement Policy"
+
+
+@pytest.mark.parametrize(
+    "document_id",
+    ["POL-XXX-999", "README.md", "README", "../.env", "travel_policy.md", ""],
+)
+def test_only_policy_document_ids_can_be_opened(document_id):
+    with pytest.raises(PolicyParseError):
+        find_policy_document(document_id)
+    with pytest.raises(PolicyParseError):
+        read_policy_document(document_id)
+
+
+def test_read_policy_document_drops_only_the_title_line():
+    text = read_policy_document("POL-TRV-001")
+    assert not text.startswith("# Domestic Travel Policy")
+    assert "| Document ID" in text
+    assert "## 3." in text
+
+
+def test_sources_are_grouped_by_document_in_id_order():
+    sources = [
+        "POL-EXP-002 §4, §2",
+        "POL-TRV-001 §5, §3",
+        "POL-EXP-002 §2, §5",
+        "POL-TRV-001 §6; POL-APR-004 §2",
+        "Company intranet",
+    ]
+    groups, other = group_sources(sources)
+
+    assert [g.label for g in groups] == [
+        "POL-TRV-001 (Domestic Travel Policy): §3, §5, §6",
+        "POL-EXP-002 (Food and Accommodation Limits): §2, §4, §5",
+        "POL-APR-004 (Approval Hierarchy): §2",
+    ]
+    assert other == ["Company intranet"]
+
+
+def test_sections_sort_numerically_and_a_bare_id_has_no_sections():
+    groups, _ = group_sources(["POL-REI-003 §10, §3.2, §3, §3.2", "POL-FAQ-005"])
+    assert groups[0].sections == ("§3", "§3.2", "§10")
+    assert groups[1].label == "POL-FAQ-005 (Exceptions and FAQ)"
+
+
+def test_no_sources_gives_no_groups():
+    assert group_sources([]) == ([], [])
