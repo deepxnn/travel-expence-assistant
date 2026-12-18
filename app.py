@@ -7,8 +7,12 @@ The agent runs in a background thread (expense_agent.background_run) that never
 touches Streamlit. A fragment polls its events every second, so the sidebar, the
 policy dialog and earlier answers keep working while a question is answered.
 
-Nothing is cached across reruns (no st.cache_resource): every question builds a new
-agent, so with runOnSave (.streamlit/config.toml) a saved change to app.py or any
+Settings come from .env locally and from the app's secrets when deployed (see
+expense_agent.settings). An optional APP_PASSWORD gates the page, and question limits
+per session and per day protect the free Gemini quota (expense_agent.usage_limits).
+
+Only the daily quota counter is cached (st.cache_resource); every question builds a
+new agent, so with runOnSave (.streamlit/config.toml) a saved change to app.py or any
 src/expense_agent module applies to the next question without a restart.
 
 Usage:
@@ -20,8 +24,10 @@ import logging
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 import streamlit as st
+from streamlit.errors import StreamlitSecretNotFoundError
 
 # src/ layout without an installed package; pytest gets the same via pytest.ini.
 # Streamlit re-executes this file on every rerun, so add the path only once.
@@ -45,13 +51,23 @@ from expense_agent.runner import (  # noqa: E402
     model_chain,
     stream_with_fallback,
 )
+from expense_agent.settings import (  # noqa: E402
+    AppSettings,
+    SettingsError,
+    apply_secrets,
+    load_app_settings,
+    password_matches,
+)
+from expense_agent.usage_limits import DailyQuota, check_question_allowed  # noqa: E402
 
 TODO_ICON = {"completed": "✅", "in_progress": "⏳", "pending": "⬜"}
 TURNS_KEY = "turns"
 # The turn whose background run is in progress.
 ACTIVE_KEY = "active_turn"
-# A question the user asked to run again, started by the next full run.
+# History index of a failed question the user asked to run again.
 RUN_AGAIN_KEY = "run_again"
+QUESTIONS_USED_KEY = "questions_used"
+AUTHENTICATED_KEY = "authenticated"
 # Document ID of the policy dialog to show; cleared when the dialog is closed.
 OPEN_POLICY_KEY = "open_policy"
 PROGRESS_POLL_SECONDS = 1
@@ -136,7 +152,7 @@ def render_policy_dialog() -> None:
 # --- Sidebar ---------------------------------------------------------------------------
 
 
-def render_sidebar() -> None:
+def render_sidebar(settings: AppSettings) -> None:
     with st.sidebar:
         st.header("About", anchor=False)
         show_markdown(
@@ -155,6 +171,52 @@ def render_sidebar() -> None:
         st.header("Models", anchor=False)
         st.caption("Tried in this order; the next one is used if a model is unavailable.")
         show_markdown("\n".join(f"{n}. `{name}`" for n, name in enumerate(model_chain(), start=1)))
+        st.header("Limits", anchor=False)
+        st.caption(
+            f"Up to {settings.max_questions_per_session} questions per session and "
+            f"{settings.max_questions_per_day} per day for the whole app (resets at midnight "
+            "Pacific time), to stay within the free AI quota."
+        )
+
+
+# --- Settings, access and limits -------------------------------------------------------
+
+
+def read_secrets() -> dict[str, Any]:
+    """The app's Streamlit secrets, or {} when there is no secrets.toml (local runs)."""
+    try:
+        return dict(st.secrets)
+    except (StreamlitSecretNotFoundError, FileNotFoundError):
+        return {}
+
+
+def load_settings_or_stop() -> AppSettings:
+    apply_secrets(read_secrets())
+    try:
+        return load_app_settings()
+    except SettingsError as error:
+        st.error(f"The app is not configured: {error}")
+        st.stop()
+
+
+def password_accepted(settings: AppSettings) -> bool:
+    """True if no password is set or this session entered it; otherwise show the form."""
+    if settings.app_password is None or st.session_state.get(AUTHENTICATED_KEY):
+        return True
+    with st.form("password"):
+        given = st.text_input("Password", type="password")
+        if st.form_submit_button("Enter"):
+            if password_matches(given, settings.app_password):
+                st.session_state[AUTHENTICATED_KEY] = True
+                st.rerun()
+            st.error("That password is not correct.")
+    return False
+
+
+@st.cache_resource
+def daily_quota(limit: int) -> DailyQuota:
+    """One quota object shared by every session of this app process."""
+    return DailyQuota(limit)
 
 
 # --- Running a question ----------------------------------------------------------------
@@ -202,9 +264,8 @@ def render_active_turn() -> None:
 
 
 def request_run_again(number: int) -> None:
-    """Button callback: take a failed question out of the history and ask it again."""
-    turn = st.session_state[TURNS_KEY].pop(number)
-    st.session_state[RUN_AGAIN_KEY] = turn.question
+    """Button callback: ask a failed question again (it leaves the history once it starts)."""
+    st.session_state[RUN_AGAIN_KEY] = number
 
 
 # --- Answers ---------------------------------------------------------------------------
@@ -290,19 +351,41 @@ def main() -> None:
     st.html(POLICY_LIST_CSS)
     st.title("Travel & Expense Assistant", anchor=False)
     st.caption("Almost Done Technologies Pvt. Ltd.: answers from the company's travel and expense policies")
-    render_sidebar()
+    settings = load_settings_or_stop()
+    if not password_accepted(settings):
+        st.stop()
+    render_sidebar(settings)
 
     turns: list[Turn] = st.session_state.setdefault(TURNS_KEY, [])
     running = ACTIVE_KEY in st.session_state
-    question = st.chat_input(
-        "Wait for the current answer ..." if running else "Ask about travel, limits, claims or approvals",
-        disabled=running,
-    )
-    question = question or st.session_state.pop(RUN_AGAIN_KEY, None)
+    used = st.session_state.get(QUESTIONS_USED_KEY, 0)
+    out_of_questions = used >= settings.max_questions_per_session
+    if running:
+        placeholder = "Wait for the current answer ..."
+    elif out_of_questions:
+        placeholder = "Question limit reached for this session"
+    else:
+        placeholder = "Ask about travel, limits, claims or approvals"
+    question = st.chat_input(placeholder, disabled=running or out_of_questions)
+
+    run_again = st.session_state.pop(RUN_AGAIN_KEY, None)
+    if not question and run_again is not None and run_again < len(turns):
+        question = turns[run_again].question
+    else:
+        run_again = None
+
+    limit_notice = None
     if question and not running:
-        start_run(question)
-        # Redraw with the new question shown and the chat input disabled.
-        st.rerun()
+        limit_notice = check_question_allowed(
+            used, settings.max_questions_per_session, daily_quota(settings.max_questions_per_day)
+        )
+        if limit_notice is None:
+            st.session_state[QUESTIONS_USED_KEY] = used + 1
+            if run_again is not None:
+                turns.pop(run_again)
+            start_run(question)
+            # Redraw with the new question shown and the chat input disabled.
+            st.rerun()
 
     for number, turn in enumerate(turns):
         with st.chat_message("user"):
@@ -315,6 +398,14 @@ def main() -> None:
             show_markdown(st.session_state[ACTIVE_KEY].question)
         with st.chat_message("assistant"):
             render_active_turn()
+
+    if limit_notice:
+        st.info(limit_notice)
+    elif out_of_questions and not running:
+        st.info(
+            "This session has used all its questions. Earlier answers and the policies stay "
+            "available."
+        )
 
     render_policy_dialog()
 

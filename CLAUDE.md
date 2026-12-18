@@ -41,10 +41,10 @@ step-by-step comments, no comments that restate what the code does.
 - If unsure about an API, read the installed source in `.venv/Lib/site-packages`. Don't guess.
 
 ## Structure
-- `learn/`: numbered standalone example scripts (`01_...py`, `02_...py`, ...)
+- `app.py`: Streamlit web UI; `run_agent.py`: CLI
 - `knowledge_base/`: 5 policy `.md` files
-- `src/expense_agent/`: the real agent code
-- `tests/`: sample questions
+- `src/expense_agent/`: the agent code
+- `tests/`: unit tests (no model calls); `evals/`: eval cases run against the real model
 
 ## Workflow
 - Keep each change small and limited to the current step.
