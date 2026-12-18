@@ -20,10 +20,18 @@ def _strip_marker(text: str) -> str:
 class TripFact(BaseModel):
     fact: str = Field(description='e.g. "Destination", "Destination tier", "Hotel nights", "Band".')
     value: str = Field(description='e.g. "Chennai", "Tier 1 (POL-TRV-001 §3)", "2", "L2".')
-    given_or_assumed: Literal["given", "assumed", "from policy"] = Field(
-        description='"given": stated in the user\'s message. "from policy": looked up in a '
-        'policy document (tier, limits). "assumed": inferred (e.g. nights from days, band).'
+    given_or_assumed: Literal["given", "assumed", "from policy", "not given"] = Field(
+        description='"given": stated in the user\'s message. "from policy": set by a '
+        'policy document (tier, limits). "assumed": inferred (e.g. nights from days, band). '
+        '"not given": the user did not state it and no policy sets it (e.g. distance).'
     )
+
+
+def _fact_value(fact: TripFact) -> str:
+    """The value with its label, e.g. "Chennai (given)"; a value equal to its label shows once."""
+    if fact.value.strip().casefold() == fact.given_or_assumed:
+        return fact.given_or_assumed
+    return f"{fact.value} ({fact.given_or_assumed})"
 
 
 class EligibleAmount(BaseModel):
@@ -79,7 +87,7 @@ class ExpenseAnswer(BaseModel):
             return [f"- {_strip_marker(item)}" for item in items] or ["- None"]
 
         lines = ["## Verdict", self.verdict, "", "## Trip facts and assumptions"]
-        lines += [f"- **{f.fact}:** {f.value} ({f.given_or_assumed})" for f in self.trip_facts]
+        lines += [f"- **{f.fact}:** {_fact_value(f)}" for f in self.trip_facts]
 
         lines += [
             "",

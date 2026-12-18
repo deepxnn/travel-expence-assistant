@@ -6,7 +6,7 @@ import pytest
 
 from expense_agent import runner
 from expense_agent.runner import MAX_MODEL_CALLS_PER_RUN, ModelCallLimitError, stream_with_fallback
-from expense_agent.schemas import ExpenseAnswer
+from expense_agent.schemas import ExpenseAnswer, TripFact
 
 ANSWER = ExpenseAnswer(verdict="Yes.", approval="Reporting Manager.", next_steps=[], sources=[])
 
@@ -84,3 +84,19 @@ def test_answer_without_trip_lists_is_valid():
     assert ANSWER.trip_facts == []
     assert ANSWER.eligible_amounts == []
     assert ANSWER.not_eligible_or_exceptions == []
+
+
+def test_unknown_trip_fact_is_labelled_not_given():
+    fact = TripFact(fact="Distance", value="unknown", given_or_assumed="not given")
+    answer = ANSWER.model_copy(update={"trip_facts": [fact]})
+    assert "- **Distance:** unknown (not given)" in answer.to_markdown()
+
+
+def test_not_given_value_with_not_given_label_is_shown_once():
+    facts = [
+        TripFact(fact="Distance", value="Not given", given_or_assumed="not given"),
+        TripFact(fact="Destination", value="Chennai", given_or_assumed="given"),
+    ]
+    markdown = ANSWER.model_copy(update={"trip_facts": facts}).to_markdown()
+    assert "- **Distance:** not given\n" in markdown
+    assert "- **Destination:** Chennai (given)" in markdown

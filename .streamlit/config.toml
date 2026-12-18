@@ -1,0 +1,5 @@
+[server]
+# Rerun the app when app.py or any imported project module (src/expense_agent/*.py) is saved.
+runOnSave = true
+# Polling works on Windows without the optional watchdog package.
+fileWatcherType = "poll"

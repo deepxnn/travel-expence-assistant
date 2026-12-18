@@ -4,7 +4,7 @@ The expected values come from POL-TRV-001 §3 and POL-EXP-002 §2 and §4; if th
 documents change, these tests should change with them.
 """
 
-from expense_agent.policy_lookup import get_trip_limits
+from expense_agent.policy_lookup import get_trip_limits, list_policy_documents
 
 
 def lookup(city: str, band: str) -> dict:
@@ -59,3 +59,13 @@ def test_unknown_band_returns_error_with_valid_bands():
     result = lookup("Chennai", "L9")
     assert "Unknown band" in result["error"]
     assert "L1, L2, L3, L4" in result["error"]
+
+
+def test_policy_documents_are_listed_in_id_order_without_the_readme():
+    documents = list_policy_documents()
+    assert [d.document_id for d in documents] == [
+        "POL-TRV-001", "POL-EXP-002", "POL-REI-003", "POL-APR-004", "POL-FAQ-005",
+    ]
+    assert documents[0].title == "Domestic Travel Policy"
+    assert documents[0].file_name == "travel_policy.md"
+    assert "README.md" not in {d.file_name for d in documents}

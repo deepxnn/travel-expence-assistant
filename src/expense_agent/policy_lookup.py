@@ -143,6 +143,33 @@ def _match_city(query: str, listed: dict[str, tuple[str, str]]) -> tuple[str, st
     return candidates[0] if len(candidates) == 1 else None
 
 
+@dataclass(frozen=True)
+class PolicyDocument:
+    document_id: str
+    title: str
+    file_name: str
+
+
+_TITLE = re.compile(r"^#\s+(.+?)\s*$", re.MULTILINE)
+
+
+def list_policy_documents() -> list[PolicyDocument]:
+    """Every knowledge-base document that has a Document ID, in Document ID number order.
+
+    Files without a Document ID (the knowledge base README) are left out.
+    """
+    documents = []
+    for path in KNOWLEDGE_BASE_DIR.glob("*.md"):
+        text = path.read_text(encoding="utf-8")
+        doc_id, title = _DOC_ID.search(text), _TITLE.search(text)
+        if doc_id:
+            documents.append(
+                PolicyDocument(doc_id.group(1), title.group(1) if title else path.stem, path.name)
+            )
+    # IDs are "POL-<area>-<number>": the number gives the documents' intended order.
+    return sorted(documents, key=lambda doc: doc.document_id.rsplit("-", 1)[-1])
+
+
 @tool
 def get_trip_limits(destination_city: str, band: str) -> dict:
     """Look up the destination city's tier and the hotel and food limits for a band.

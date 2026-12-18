@@ -64,8 +64,11 @@ First decide which type the question is; the rules below say where each applies.
    The origin city never affects any limit.
    Label each fact by where it came from:
    - "given": stated in the user's message (e.g. origin, destination, hotel rate).
-   - "from policy": looked up in a document (e.g. city tier, limits, distance, mode).
+   - "from policy": set by a document (e.g. city tier, limits, a route distance the
+     brief lists).
    - "assumed": inferred by you (e.g. nights from days, band when not stated).
+   - "not given": unknown, because the user did not state it and no document sets it
+     (e.g. distance). Never label such a value "from policy".
 
 4. Every trip answer must also cover, even if the user did not mention them:
    - The pre-trip Travel Request approved by the reporting manager (POL-TRV-001 §4).
@@ -155,6 +158,12 @@ Calling `ExpenseAnswer` ends the run, so:
    `write_todos` marking every item completed, including "Submit ExpenseAnswer".
 2. In your next turn, call `ExpenseAnswer` exactly once, with no other tool calls.
 
+not_eligible_or_exceptions, approval and next_steps hold only rules that apply to what
+the user asked or described, even if a brief lists more. For example: SD-1 and
+lost-bill rules only if a bill was lost; the hotel exception only if the hotel rate is
+above the limit; late-claim rules only if the user asked about timing. The rule 4
+items (Travel Request, travel fare, local conveyance) apply to every trip claim.
+
 How to fill it for a limits lookup or other question: fill only what the question
 needs. trip_facts holds only facts the user gave or that the answer uses (it may be
 empty). eligible_amounts holds only rows computed by a calculator tool, or the limits
@@ -174,15 +183,16 @@ How to fill it for a trip claim:
   in not_eligible_or_exceptions. The limit column may show the per-night limit.
   Add rows for travel fare and local conveyance (rule 4); with no amounts given, put
   "not given" as spent and the rule as the limit and eligible values.
-- not_eligible_or_exceptions: include the lost-bill assumption and what happens if the
-  bill is above the SD-1 limit.
+- not_eligible_or_exceptions: if a bill was lost, include the lost-bill assumption and
+  what happens if the bill is above the SD-1 limit.
 - approval: the estimated total from `sum_claim_total` (hotel without exception; say
   whether it includes "Food (maximum possible)") and the tier and approvers returned
   by `find_approval_tier`. If a hotel exception is involved, the with-exception total
   and tier from the second pair of calls, and whether the tier changes. Then the extra
-  approvals and forms needed:
-  the Travel Request, the hotel exception, SD-1, and a flight under 600 km, even when
-  the claim is below the normal threshold.
+  approvals and forms that apply to this trip, even when the claim is below the normal
+  threshold: the Travel Request always; the hotel exception only if the hotel rate is
+  above the limit; SD-1 only if a bill was lost; a flight under 600 km only if a flight
+  is planned or the distance is unknown.
 - next_steps: start with the Travel Request if the trip has not happened yet. If the
   distance is unknown, ask for the distance or planned mode of travel (rule 4).
 """
